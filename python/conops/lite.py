@@ -1,7 +1,7 @@
 import uuid
 from json import loads
 from logging import getLogger
-from typing import KeysView
+from typing import KeysView, Mapping
 from urllib.parse import urlsplit
 
 import pyre
@@ -46,10 +46,6 @@ class LiteNetwork:
         Mapping from node IDs to their TCP endpoints. If ``None``,
         Pyre is used for neighbor discovery. Otherwise, the network
         connects directly to the specified endpoints.
-
-    close_wait : float, optional
-        Maximum time in seconds to retain pending outbound messages
-        during shutdown.
 
     Notes
     -----
@@ -262,7 +258,7 @@ class LiteNetwork:
 
     def neighborwise_exchange(
         self,
-        state_map: dict[str, NDArray],
+        state_map: Mapping[str, NDArray],
     ) -> dict[str, NDArray]:
         """
         Exchanges distinct states with neighboring nodes.
@@ -272,7 +268,7 @@ class LiteNetwork:
 
         Parameters
         ----------
-        state_map : dict[str, NDArray]
+        state_map : Mapping[str, NDArray]
             Mapping from neighbor node IDs to the states to be sent.
             The keys must match the configured neighbors.
 
@@ -299,7 +295,7 @@ class LiteNetwork:
         unchanged until ZeroMQ has finished using them.
         """
         if self._out_socket is None:
-            raise RuntimeError("FastNetwork is not bound")
+            raise RuntimeError("LiteNetwork is not bound")
 
         if state_map.keys() != self._neighbors.keys():
             missing = self._neighbors.keys() - state_map.keys()
@@ -358,7 +354,7 @@ class LiteNetwork:
         buffer remains unchanged until ZeroMQ has finished using it.
         """
         if self._out_socket is None:
-            raise RuntimeError("FastNetwork is not bound")
+            raise RuntimeError("LiteNetwork is not bound")
 
         meta, payload = self._transform.encode(state)
         payload = np.ascontiguousarray(payload)

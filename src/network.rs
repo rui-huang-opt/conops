@@ -1574,13 +1574,37 @@ impl CoreNetwork {
             }
         }
 
-        let multicast_interface = multicast_interface
-            .map(|ip| {
-                ip.parse::<Ipv4Addr>().map_err(|_| {
-                    PyValueError::new_err("multicast_interface must be a valid IPv4 address")
+        let multicast_interface = if neighbors.is_some() && peer_endpoints.is_none() {
+            multicast_interface
+                .as_deref()
+                .map(|name| {
+                    let mut addresses = if_addrs::get_if_addrs()
+                        .map_err(|err| PyRuntimeError::new_err(err.to_string()))?
+                        .into_iter()
+                        .filter(|iface| iface.name == name)
+                        .filter_map(|iface| match iface.addr {
+                            if_addrs::IfAddr::V4(addr) => Some(addr.ip),
+                            _ => None,
+                        });
+
+                    let ip = addresses.next().ok_or_else(|| {
+                        PyValueError::new_err(format!(
+                            "No IPv4 address found for multicast interface '{name}'"
+                        ))
+                    })?;
+
+                    if addresses.next().is_some() {
+                        return Err(PyValueError::new_err(format!(
+                            "Multiple IPv4 addresses found for multicast interface '{name}'"
+                        )));
+                    }
+
+                    Ok(ip)
                 })
-            })
-            .transpose()?;
+                .transpose()?
+        } else {
+            None
+        };
 
         let config = NetworkConfig {
             max_message_size,
