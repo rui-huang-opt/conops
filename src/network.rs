@@ -23,7 +23,7 @@ use pyo3::{
     types::{PyBytes, PyDict, PyMemoryView, PyTuple},
 };
 use tokio::{
-    net::{TcpListener, TcpStream, tcp::OwnedReadHalf, tcp::OwnedWriteHalf},
+    net::{TcpListener, TcpSocket, TcpStream, tcp::OwnedReadHalf, tcp::OwnedWriteHalf},
     sync::{Notify, mpsc as async_mpsc, oneshot},
     task::JoinHandle,
     time::{MissedTickBehavior, interval, timeout},
@@ -288,6 +288,32 @@ enum ConnectEvent {
     },
 }
 
+async fn connect_tcp(address: &str, interface: Option<Ipv4Addr>) -> io::Result<TcpStream> {
+    let Some(ip) = interface else {
+        return TcpStream::connect(address).await;
+    };
+
+    let mut last_error = io::Error::new(
+        io::ErrorKind::AddrNotAvailable,
+        "No IPv4 address available for TCP connection",
+    );
+
+    for target in tokio::net::lookup_host(address)
+        .await?
+        .filter(|addr| addr.is_ipv4())
+    {
+        let socket = TcpSocket::new_v4()?;
+        socket.bind((ip, 0).into())?;
+
+        match socket.connect(target).await {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_error = err,
+        }
+    }
+
+    Err(last_error)
+}
+
 // Connection setup is shared by explicit and discovered connections.
 fn start_connect(
     my_id: &str,
@@ -295,6 +321,7 @@ fn start_connect(
     addresses: Vec<String>,
     events: async_mpsc::UnboundedSender<ConnectEvent>,
     reply: Option<Reply>,
+    interface: Option<Ipv4Addr>,
 ) {
     let my_id = my_id.to_owned();
     tokio::spawn(async move {
@@ -303,7 +330,7 @@ fn start_connect(
 
         for address in addresses {
             let attempt = timeout(CONNECT_TIMEOUT, async {
-                let stream = TcpStream::connect(&address).await?;
+                let stream = connect_tcp(&address, interface).await?;
                 handshake(stream, &my_id).await
             })
             .await;
@@ -794,16 +821,43 @@ fn progress_drain(
     unacked: &HashMap<PeerIndex, UnackedMessages>,
     capacity_changed: &Notify,
 ) -> Result<bool, String> {
-    if let Some(waiting) = drain.waiting.as_ref() {
-        // A writer from another TCP session cannot satisfy an old marker.
-        for (&index, &session) in waiting {
-            if !peers.live.get(&index).is_some_and(|p| p.session == session) {
-                return Err(format!(
-                    "Peer {} disconnected during drain",
-                    peers.ids[index]
-                ));
+    if let Some(waiting) = drain.waiting.as_mut() {
+        let mut departed = Vec::new();
+
+        for (&index, &session) in waiting.iter() {
+            match peers.live.get(&index) {
+                Some(peer) if peer.session == session => {}
+
+                Some(_) => {
+                    return Err(format!(
+                        "Peer {} changed TCP session during drain",
+                        peers.ids[index]
+                    ));
+                }
+
+                None => {
+                    // All outgoing DATA must have been acknowledged before
+                    // entering this phase. A departed peer no longer needs
+                    // additional ACK writes from this node.
+                    if unacked
+                        .get(&index)
+                        .is_some_and(|messages| !messages.frames.is_empty())
+                    {
+                        return Err(format!(
+                            "Peer {} disconnected with unacknowledged DATA",
+                            peers.ids[index]
+                        ));
+                    }
+
+                    departed.push(index);
+                }
             }
         }
+
+        for index in departed {
+            waiting.remove(&index);
+        }
+
         return Ok(waiting.is_empty());
     }
 
@@ -965,17 +1019,15 @@ async fn run_network(
     neighbors: Option<HashSet<String>>,
     group_id: String,
     peer_endpoints: Option<HashMap<String, String>>,
-    multicast_interface: Option<Ipv4Addr>,
+    interface: Option<Ipv4Addr>,
     config: NetworkConfig,
     mut stop_rx: oneshot::Receiver<()>,
     mut command_rx: async_mpsc::UnboundedReceiver<Command>,
     ready_tx: oneshot::Sender<Result<(), String>>,
 ) {
-    // Bind all interfaces so discovered LAN addresses can reach the listener.
-    // Use only in trusted networks; this is not an authenticated service.
-    let address = format!("0.0.0.0:{port}");
+    let listen_ip = interface.unwrap_or(Ipv4Addr::UNSPECIFIED);
 
-    let listener = match TcpListener::bind(&address).await {
+    let listener = match TcpListener::bind((listen_ip, port)).await {
         Ok(listener) => listener,
         Err(err) => {
             let _ = ready_tx.send(Err(err.to_string()));
@@ -993,7 +1045,7 @@ async fn run_network(
     // Use UDP scouting only for fixed-topology networks without static endpoints.
     // Explicit peer endpoints keep the fixed topology but skip multicast discovery.
     let mut discovery = if neighbors.is_some() && peer_endpoints.is_none() {
-        match Discovery::new(&node_id, actual_port, &group_id, multicast_interface) {
+        match Discovery::new(&node_id, actual_port, &group_id, interface) {
             Ok(discovery) => Some(discovery),
             Err(err) => {
                 let _ = ready_tx.send(Err(format!("Cannot start UDP scouting: {err}")));
@@ -1004,7 +1056,12 @@ async fn run_network(
         None
     };
 
-    info!("[{node_id}] Listening on 0.0.0.0:{actual_port}");
+    info!(
+        "[{node_id}] Listening on {}",
+        listener
+            .local_addr()
+            .expect("listener address already checked")
+    );
     let _ = ready_tx.send(Ok(()));
 
     let (established_tx, mut established_rx) = async_mpsc::unbounded_channel::<ConnectEvent>();
@@ -1093,7 +1150,7 @@ async fn run_network(
                             let _ = reply.send(Err(format!("Already connected or connecting to {peer_id}")));
                         } else {
                             addresses.insert(peer_id.clone(), vec![address.clone()]);
-                            start_connect(&node_id, peer_id, vec![address], established_tx.clone(), Some(reply));
+                            start_connect(&node_id, peer_id, vec![address], established_tx.clone(), Some(reply), interface.clone());
                         }
                     }
                     Some(Command::Peers { reply }) => {
@@ -1274,6 +1331,7 @@ async fn run_network(
                                     candidates,
                                     established_tx.clone(),
                                     None,
+                                    interface.clone(),
                                 );
                             }
                         }
@@ -1299,6 +1357,7 @@ async fn run_network(
                             candidates.clone(),
                             established_tx.clone(),
                             None,
+                            interface.clone(),
                         );
                     }
                 }
@@ -1387,7 +1446,7 @@ pub struct CoreNetwork {
     neighbors: Option<HashSet<String>>,
     group_id: String,
     peer_endpoints: Option<HashMap<String, String>>,
-    multicast_interface: Option<Ipv4Addr>,
+    interface: Option<Ipv4Addr>,
     config: NetworkConfig,
     exchange_session: Mutex<ExchangeSession>,
     commands: Option<async_mpsc::UnboundedSender<Command>>,
@@ -1521,7 +1580,7 @@ impl CoreNetwork {
         neighbors=None,
         group_id="default",
         peer_endpoints=None,
-        multicast_interface=None,
+        interface=None,
         max_message_size=DEFAULT_MAX_MESSAGE_SIZE,
         max_unacked_bytes=DEFAULT_MAX_UNACKED_BYTES,
         max_early_bytes=DEFAULT_MAX_EARLY_BYTES,
@@ -1532,7 +1591,7 @@ impl CoreNetwork {
         neighbors: Option<Vec<String>>,
         group_id: &str,
         peer_endpoints: Option<HashMap<String, String>>,
-        multicast_interface: Option<String>,
+        interface: Option<String>,
         max_message_size: usize,
         max_unacked_bytes: usize,
         max_early_bytes: usize,
@@ -1574,37 +1633,31 @@ impl CoreNetwork {
             }
         }
 
-        let multicast_interface = if neighbors.is_some() && peer_endpoints.is_none() {
-            multicast_interface
-                .as_deref()
-                .map(|name| {
-                    let mut addresses = if_addrs::get_if_addrs()
-                        .map_err(|err| PyRuntimeError::new_err(err.to_string()))?
-                        .into_iter()
-                        .filter(|iface| iface.name == name)
-                        .filter_map(|iface| match iface.addr {
-                            if_addrs::IfAddr::V4(addr) => Some(addr.ip),
-                            _ => None,
-                        });
+        let interface = interface
+            .as_deref()
+            .map(|name| {
+                let mut addresses = if_addrs::get_if_addrs()
+                    .map_err(|err| PyRuntimeError::new_err(err.to_string()))?
+                    .into_iter()
+                    .filter(|iface| iface.name == name)
+                    .filter_map(|iface| match iface.addr {
+                        if_addrs::IfAddr::V4(addr) => Some(addr.ip),
+                        _ => None,
+                    });
 
-                    let ip = addresses.next().ok_or_else(|| {
-                        PyValueError::new_err(format!(
-                            "No IPv4 address found for multicast interface '{name}'"
-                        ))
-                    })?;
+                let ip = addresses.next().ok_or_else(|| {
+                    PyValueError::new_err(format!("No IPv4 address found for interface '{name}'"))
+                })?;
 
-                    if addresses.next().is_some() {
-                        return Err(PyValueError::new_err(format!(
-                            "Multiple IPv4 addresses found for multicast interface '{name}'"
-                        )));
-                    }
+                if addresses.next().is_some() {
+                    return Err(PyValueError::new_err(format!(
+                        "Multiple IPv4 addresses found for interface '{name}'"
+                    )));
+                }
 
-                    Ok(ip)
-                })
-                .transpose()?
-        } else {
-            None
-        };
+                Ok(ip)
+            })
+            .transpose()?;
 
         let config = NetworkConfig {
             max_message_size,
@@ -1619,7 +1672,7 @@ impl CoreNetwork {
             neighbors,
             group_id: group_id.to_owned(),
             peer_endpoints,
-            multicast_interface,
+            interface,
             config,
             exchange_session: Mutex::new(ExchangeSession::default()),
             commands: None,
@@ -1643,7 +1696,7 @@ impl CoreNetwork {
         let neighbors = self.neighbors.clone();
         let group_id = self.group_id.clone();
         let peer_endpoints = self.peer_endpoints.clone();
-        let multicast_interface = self.multicast_interface;
+        let interface = self.interface.clone();
         let config = self.config;
         let worker = thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -1656,7 +1709,7 @@ impl CoreNetwork {
                     neighbors,
                     group_id,
                     peer_endpoints,
-                    multicast_interface,
+                    interface,
                     config,
                     stop_rx,
                     command_rx,

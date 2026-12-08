@@ -45,7 +45,7 @@ class Network:
         Fixed neighbor IDs and their associated weights.
 
     group_id : str, optional
-        Group identifier for mDNS discovery. Defaults to ``"default"``.
+        Group identifier for UDP discovery. Defaults to ``"default"``.
 
     port : int, optional
         Local TCP listening port. Defaults to ``0`` for automatic assignment.
@@ -57,9 +57,14 @@ class Network:
     peer_endpoints : Mapping[str, str] | None, optional
         TCP endpoints for this node and every neighbor, e.g.
         ``{"0": "tcp://node-0:5000", "1": "tcp://node-1:5000"}``.
-        When provided, disables mDNS discovery and uses the configured
+        When provided, disables UDP discovery and uses the configured
         addresses for initial connections and reconnection attempts.
-        When ``None``, neighbors are discovered through mDNS.
+        When ``None``, neighbors are discovered through UDP scouting.
+
+    interface : str | None, optional
+        Network interface used for UDP discovery and TCP communication,
+        e.g. ``"wlan1"``. The interface must have exactly one IPv4
+        address. When ``None``, the operating system selects the interface.
 
     max_message_size : int, optional
         Maximum encoded DATA frame size in bytes. Defaults to 64 MiB.
@@ -88,7 +93,7 @@ class Network:
         port: int = 0,
         transform: Transform | None = None,
         peer_endpoints: Mapping[str, str] | None = None,
-        multicast_interface: str | None = None,
+        interface: str | None = None,
         max_message_size: int = 64 * 1024 * 1024,
         max_unacked_bytes: int = 128 * 1024 * 1024,
         max_early_bytes: int = 128 * 1024 * 1024,
@@ -107,7 +112,7 @@ class Network:
             neighbors=list(self._neighbors),
             group_id=group_id,
             peer_endpoints=peer_endpoints_,
-            multicast_interface=multicast_interface,
+            interface=interface,
             max_message_size=max_message_size,
             max_unacked_bytes=max_unacked_bytes,
             max_early_bytes=max_early_bytes,
