@@ -133,10 +133,12 @@ impl Discovery {
 
         // Reply to the unique source port of each SCOUT, not the shared port.
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-        socket.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0).into())?;
 
         if let Some(ip) = interface {
+            socket.bind(&SocketAddrV4::new(ip, 0).into())?;
             socket.set_multicast_if_v4(&ip)?;
+        } else {
+            socket.bind(&SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0).into())?;
         }
 
         socket.set_nonblocking(true)?;
