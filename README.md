@@ -104,19 +104,23 @@ network.start()
 network.wait_connected(timeout=30)
 ```
 
-### Selecting a Multicast Interface
+### Selecting a Network Interface
 
-On machines with multiple network interfaces, specify the local IPv4 address of the interface used for UDP multicast scouting:
+On machines with multiple network interfaces, the optional `interface` parameter specifies the network interface used for UDP discovery and TCP communication:
 
 ```python
 network = Network(
     node_id="1",
     neighbors={"2": 0.45, "5": 0.45},
-    multicast_interface="10.42.0.1",
+    interface="wlan1",
 )
 ```
 
-Use the IPv4 address assigned to this node's interface, not an interface name such as `wlan1`. When omitted, the operating system selects the multicast interface. This option affects UDP multicast discovery, not the TCP listening interface, and is ignored when `peer_endpoints` is provided.
+The specified interface must have exactly one IPv4 address. When omitted, the operating system determines the network interfaces used for communication.
+
+This option applies to both automatic discovery and manually configured TCP connections.
+
+For cross-platform compatibility, interface selection is implemented using the IPv4 address assigned to the specified interface rather than binding sockets directly to the physical network device. Consequently, it does not strictly guarantee that traffic traverses the specified physical interface, as the actual network path remains subject to the operating system's routing configuration.
 
 Once connected, the node can exchange NumPy arrays and apply operators such as `laplacian()` and `weighted_mix()`.
 
