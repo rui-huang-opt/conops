@@ -1,11 +1,12 @@
 """
-Test ConOps TCP reconnection and unacknowledged DATA replay.
+Test ConOps fail-fast behavior after a TCP disconnection.
 
 Two worker processes communicate through a local TCP proxy. At exchange ID 3,
-the proxy drops both DATA frames, closes the TCP connection, and allows the
-Rust backend to reconnect and replay them.
+the proxy drops both DATA frames and closes the TCP connection.
 
-Run: python -m pytest -v tests/test_reconnect.py
+The current exchange must fail, and subsequent exchanges must be rejected.
+
+Run: python -m pytest -v tests/test_disconnect.py
 """
 
 from concurrent.futures import ProcessPoolExecutor
@@ -13,13 +14,12 @@ from multiprocessing import get_context
 import socket
 import struct
 import threading
-import time
 
 import numpy as np
+import pytest
 
 from conops import Network
 
-N_EXCHANGES = 7
 CUT_EXCHANGE = 3
 EXCHANGE_TIMEOUT = 20.0
 
@@ -54,7 +54,6 @@ class FaultProxy:
     def __init__(self, target_port: int, cut_exchange: int):
         self.target_port = target_port
         self.cut_exchange = cut_exchange
-        self.cut_key = cut_exchange.to_bytes(8, "big")
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.listener.bind(("127.0.0.1", 0))
@@ -67,7 +66,6 @@ class FaultProxy:
         self._lock = threading.Lock()
         self._seen: set[str] = set()
         self._connections: list[tuple[socket.socket, socket.socket]] = []
-        self.connection_count = 0
         self._accept_thread = threading.Thread(target=self._accept, daemon=True)
 
     def __enter__(self):
@@ -87,7 +85,8 @@ class FaultProxy:
     def did_cut(self) -> bool:
         return self._cut.is_set()
 
-    def _close_pair(self, pair: tuple[socket.socket, socket.socket]) -> None:
+    @staticmethod
+    def _close_pair(pair: tuple[socket.socket, socket.socket]) -> None:
         for sock in pair:
             try:
                 sock.shutdown(socket.SHUT_RDWR)
@@ -110,23 +109,28 @@ class FaultProxy:
                 )
                 client.settimeout(None)
                 server.settimeout(None)
-            except OSError as exc:
-                print(f"[proxy] Cannot connect to node 2: {exc}", flush=True)
+            except OSError:
+                # The target node may not have started yet.
                 client.close()
                 continue
 
             pair = (client, server)
             with self._lock:
-                self.connection_count += 1
-                number = self.connection_count
+                if self._stop.is_set():
+                    self._close_pair(pair)
+                    return
                 self._connections.append(pair)
-            print(f"[proxy] TCP connection #{number} established", flush=True)
 
             threading.Thread(
-                target=self._relay, args=(client, server, "1->2", pair), daemon=True
+                target=self._relay,
+                args=(client, server, "1->2", pair),
+                daemon=True,
             ).start()
+
             threading.Thread(
-                target=self._relay, args=(server, client, "2->1", pair), daemon=True
+                target=self._relay,
+                args=(server, client, "2->1", pair),
+                daemon=True,
             ).start()
 
     def _relay(
@@ -142,33 +146,34 @@ class FaultProxy:
                 size = struct.unpack("!I", prefix)[0]
                 frame = recv_exact(source, size)
 
-                # DATA frame: type (1 byte) | key length (2 bytes) | key | payload.
-                target_data = False
-                if len(frame) >= 3 and frame[0] == 0:
-                    key_length = struct.unpack_from("!H", frame, 1)[0]
-                    target_data = (
-                        not self._cut.is_set()
-                        and key_length == len(self.cut_key)
-                        and len(frame) >= 3 + key_length
-                        and frame[3 : 3 + key_length] == self.cut_key
-                    )
+                # DATA: type (u8) | exchange ID (u64 BE) |
+                #       metadata length (u32 BE) | metadata | payload.
+                target_data = (
+                    not self._cut.is_set()
+                    and len(frame) >= 13
+                    and frame[0] == 0
+                    and struct.unpack_from("!Q", frame, 1)[0] == self.cut_exchange
+                )
 
                 if target_data:
                     with self._lock:
                         self._seen.add(direction)
                         print(
-                            f"[proxy] Intercepted exchange {self.cut_exchange} ({direction})",
+                            f"[proxy] Intercepted exchange "
+                            f"{self.cut_exchange} ({direction})",
                             flush=True,
                         )
-                        if len(self._seen) == 2 and not self._cut.is_set():
+
+                        if len(self._seen) == 2:
                             print(
-                                "[proxy] Dropping both DATA frames and disconnecting TCP",
+                                "[proxy] Dropping both DATA frames "
+                                "and disconnecting TCP",
                                 flush=True,
                             )
                             self._cut.set()
-                            self._close_pair(pair)
 
                     # Neither DATA frame is forwarded.
+                    # Wait until both directions have been intercepted.
                     self._cut.wait(timeout=EXCHANGE_TIMEOUT)
                     return
 
@@ -181,44 +186,61 @@ class FaultProxy:
             self._close_pair(pair)
 
 
-def worker(node_id: str, endpoints: dict[str, str]) -> tuple[str, list[float]]:
+def worker(node_id: str, endpoints: dict[str, str]) -> str:
     peer_id = "2" if node_id == "1" else "1"
     network = Network(
         node_id=node_id,
         neighbors={peer_id: 1.0},
-        group_id="reconnect-smoke-test",
+        group_id="disconnect-smoke-test",
         peer_endpoints=endpoints,
     )
 
-    elapsed: list[float] = []
     try:
         network.start()
         network.wait_connected(timeout=20)
 
-        for k in range(N_EXCHANGES):
+        # Exchanges before the injected fault must succeed.
+        for k in range(CUT_EXCHANGE):
             state = np.array([int(node_id), k], dtype=np.int64)
-            start = time.perf_counter()
             received = network.exchange(state, timeout=EXCHANGE_TIMEOUT)
-            elapsed.append(time.perf_counter() - start)
 
+            assert set(received) == {peer_id}
             expected = np.array([int(peer_id), k], dtype=np.int64)
             np.testing.assert_array_equal(received[peer_id], expected)
 
-        return node_id, elapsed
+        # The proxy drops both DATA frames and disconnects TCP.
+        state = np.array([int(node_id), CUT_EXCHANGE], dtype=np.int64)
+
+        with pytest.raises(RuntimeError, match=f"Peer {peer_id} disconnected"):
+            network.exchange(state, timeout=EXCHANGE_TIMEOUT)
+
+        # A failed session must reject subsequent exchanges.
+        with pytest.raises(RuntimeError):
+            network.exchange(state, timeout=EXCHANGE_TIMEOUT)
+
+        return node_id
+
     finally:
-        network.close()
+        # Failed sessions must be closed without a FINISH handshake.
+        network.close(timeout=0)
 
 
-def test_reconnect() -> None:
+def test_disconnect() -> None:
     node1_port, node2_port = available_ports()
     addr1 = f"tcp://127.0.0.1:{node1_port}"
     addr2 = f"tcp://127.0.0.1:{node2_port}"
 
     with FaultProxy(node2_port, CUT_EXCHANGE) as proxy:
-        # Only node 1 actively connects (smaller ID). Route that connection via proxy.
-        # Node 2 listens on its actual port and responds through the same proxy.
-        endpoints1 = {"1": addr1, "2": f"tcp://127.0.0.1:{proxy.port}"}
-        endpoints2 = {"1": addr1, "2": addr2}
+        # Only node 1 actively connects (smaller ID).
+        # Route that connection through the fault proxy.
+        endpoints1 = {
+            "1": addr1,
+            "2": f"tcp://127.0.0.1:{proxy.port}",
+        }
+        endpoints2 = {
+            "1": addr1,
+            "2": addr2,
+        }
 
         ctx = get_context("spawn")
         with ProcessPoolExecutor(max_workers=2, mp_context=ctx) as executor:
@@ -228,15 +250,5 @@ def test_reconnect() -> None:
             ]
             results = [future.result(timeout=90) for future in futures]
 
-        print("\nExchange latencies (seconds):")
-        for node_id, times in results:
-            print(f"  Node {node_id}: {[round(t, 3) for t in times]}")
-
-        if not proxy.did_cut or proxy.connection_count < 2:
-            raise AssertionError(
-                "The proxy did not complete the disconnect/reconnect test"
-            )
-
-
-if __name__ == "__main__":
-    test_reconnect()
+        assert set(results) == {"1", "2"}
+        assert proxy.did_cut, "The proxy did not drop DATA in both directions"

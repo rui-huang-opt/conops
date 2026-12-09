@@ -1,9 +1,9 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
 
-/// Stable for the lifetime of a Network, including across TCP reconnections.
+/// Stable peer index within a Network session.
 /// Indices are local to a Network and are never sent on the wire.
 pub type PeerIndex = usize;
 
@@ -50,41 +50,56 @@ impl PeerLayout {
 /// every exchange. Payloads are moved, not copied; slot storage can be recycled.
 #[derive(Debug)]
 pub struct Batch {
-    key: Bytes,
+    exchange_id: u64,
     layout: Arc<PeerLayout>,
     received: Vec<Option<Bytes>>,
     remaining: usize,
 }
 
 impl Batch {
-    pub fn new(key: Bytes, layout: Arc<PeerLayout>, mut recycled: Vec<Option<Bytes>>) -> Self {
+    pub fn new(
+        exchange_id: u64,
+        layout: Arc<PeerLayout>,
+        mut recycled: Vec<Option<Bytes>>,
+    ) -> Self {
         recycled.clear();
         recycled.resize_with(layout.len(), || None);
+
         let remaining = layout.len();
+
         Self {
-            key,
+            exchange_id,
             layout,
             received: recycled,
             remaining,
         }
     }
 
-    pub fn key(&self) -> &Bytes {
-        &self.key
+    pub fn exchange_id(&self) -> u64 {
+        self.exchange_id
     }
 
     pub fn expects(&self, peer: PeerIndex) -> bool {
         self.layout.slot(peer).is_some()
     }
 
-    pub fn insert(&mut self, peer: PeerIndex, payload: Bytes) -> Result<bool, &'static str> {
+    pub fn has_received(&self, peer: PeerIndex) -> bool {
+        self.layout
+            .slot(peer)
+            .is_some_and(|slot| self.received[slot].is_some())
+    }
+
+    pub fn insert(&mut self, peer: PeerIndex, payload: Bytes) -> Result<(), &'static str> {
         let slot = self.layout.slot(peer).ok_or("Unexpected peer")?;
+
         if self.received[slot].is_some() {
-            return Ok(false);
+            return Err("Duplicate exchange message");
         }
+
         self.received[slot] = Some(payload);
         self.remaining -= 1;
-        Ok(true)
+
+        Ok(())
     }
 
     pub fn is_complete(&self) -> bool {
@@ -107,16 +122,11 @@ impl Batch {
         self.received.clear();
         Ok((result, self.received))
     }
-
-    pub fn recycle(mut self) -> Vec<Option<Bytes>> {
-        self.received.clear();
-        self.received
-    }
 }
 
 #[derive(Debug)]
 struct EarlyEntry {
-    key: Bytes,
+    exchange_id: u64,
     payload: Bytes,
 }
 
@@ -151,99 +161,71 @@ impl EarlyMessages {
 
     pub fn insert(
         &mut self,
-        key: Bytes,
+        exchange_id: u64,
         peer: PeerIndex,
         payload: Bytes,
-    ) -> Result<bool, &'static str> {
-        if let Some(Some(entry)) = self.entries.get(peer) {
-            return if entry.key == key {
-                Ok(false)
-            } else {
-                Err("Peer already has an early exchange message")
-            };
+    ) -> Result<(), &'static str> {
+        if let Some(Some(_)) = self.entries.get(peer) {
+            return Err("Peer already has an early exchange message");
         }
+
         if self.count >= self.max_messages
             || payload.len() > self.max_bytes.saturating_sub(self.bytes)
         {
             return Err("Early message buffer full");
         }
+
         self.reserve_peers(peer + 1);
+
         self.count += 1;
         self.bytes += payload.len();
-        self.entries[peer] = Some(EarlyEntry { key, payload });
-        Ok(true)
+
+        self.entries[peer] = Some(EarlyEntry {
+            exchange_id,
+            payload,
+        });
+
+        Ok(())
     }
 
-    /// Non-destructive validation. This must precede any early-data removal.
+    /// Non-destructive validation before moving early DATA.
     pub fn check_batch(&self, batch: &Batch) -> Result<(), &'static str> {
         for (peer, entry) in self.entries.iter().enumerate() {
-            if let Some(entry) = entry
-                && entry.key == batch.key()
-                && !batch.expects(peer)
-            {
-                return Err("Unexpected peer in early message cache");
+            if let Some(entry) = entry {
+                if entry.exchange_id != batch.exchange_id() {
+                    return Err("Unexpected early exchange ID");
+                }
+
+                if !batch.expects(peer) {
+                    return Err("Unexpected peer in early message cache");
+                }
+
+                if batch.has_received(peer) {
+                    return Err("Duplicate exchange message");
+                }
             }
         }
+
         Ok(())
     }
 
-    /// Transactional with respect to validation errors: on Err, nothing moves.
-    /// Call only after every outbound permit and unacked budget is reserved.
+    /// Transactional with respect to validation errors.
+    /// Call only after every outbound permit has been reserved.
     pub fn fill_batch(&mut self, batch: &mut Batch) -> Result<(), &'static str> {
         self.check_batch(batch)?;
+
         for (peer, slot) in self.entries.iter_mut().enumerate() {
-            if slot.as_ref().is_some_and(|entry| &entry.key == batch.key()) {
-                let entry = slot.take().expect("checked early entry");
+            if let Some(entry) = slot.take() {
                 self.count -= 1;
                 self.bytes -= entry.payload.len();
-                // check_batch() established membership; duplicate inserts are safe.
+
                 batch
                     .insert(peer, entry.payload)
-                    .expect("validated early peer");
+                    .expect("validated early message");
             }
         }
+
         Ok(())
-    }
-
-    pub fn remove_peer(&mut self, peer: PeerIndex) {
-        if let Some(entry) = self.entries.get_mut(peer).and_then(Option::take) {
-            self.count -= 1;
-            self.bytes -= entry.payload.len();
-        }
-    }
-}
-
-/// Bounded record, unchanged: callers must not deliberately reuse old keys.
-#[derive(Debug)]
-pub struct CompletedKeys {
-    keys: HashSet<Bytes>,
-    order: VecDeque<Bytes>,
-    capacity: usize,
-}
-
-impl CompletedKeys {
-    pub fn new(capacity: usize) -> Self {
-        Self {
-            keys: HashSet::new(),
-            order: VecDeque::new(),
-            capacity,
-        }
-    }
-
-    pub fn contains(&self, key: &Bytes) -> bool {
-        self.keys.contains(key)
-    }
-
-    pub fn insert(&mut self, key: Bytes) {
-        if self.capacity == 0 || !self.keys.insert(key.clone()) {
-            return;
-        }
-        self.order.push_back(key);
-        if self.order.len() > self.capacity {
-            if let Some(oldest) = self.order.pop_front() {
-                self.keys.remove(&oldest);
-            }
-        }
     }
 }
 
@@ -251,22 +233,28 @@ impl CompletedKeys {
 mod tests {
     use super::*;
 
-    fn key(s: &'static [u8]) -> Bytes {
-        Bytes::from_static(s)
-    }
     fn layout() -> Arc<PeerLayout> {
         Arc::new(PeerLayout::new(vec![(2, "B".into()), (7, "C".into())]))
     }
 
     #[test]
     fn indexed_batch_duplicate_and_unexpected_peer() {
-        let mut b = Batch::new(key(b"k"), layout(), Vec::new());
-        assert_eq!(b.insert(2, key(b"first")), Ok(true));
-        assert_eq!(b.insert(2, key(b"duplicate")), Ok(false));
-        assert!(b.insert(1, key(b"bad")).is_err());
+        let mut b = Batch::new(0, layout(), Vec::new());
+
+        assert!(!b.has_received(2));
+        assert_eq!(b.insert(2, Bytes::from_static(b"first")), Ok(()));
+        assert!(b.has_received(2));
+
+        assert!(b.insert(2, Bytes::from_static(b"duplicate")).is_err());
+        assert!(b.insert(1, Bytes::from_static(b"bad")).is_err());
+        assert!(!b.has_received(1));
         assert!(!b.is_complete());
-        assert_eq!(b.insert(7, key(b"second")), Ok(true));
+
+        assert_eq!(b.insert(7, Bytes::from_static(b"second")), Ok(()));
+        assert!(b.is_complete());
+
         let (r, slots) = b.take().unwrap();
+
         assert_eq!(&r["B"][..], b"first");
         assert_eq!(&r["C"][..], b"second");
         assert!(slots.is_empty());
@@ -275,12 +263,17 @@ mod tests {
 
     #[test]
     fn storage_is_reused_without_retaining_old_payloads() {
-        let mut b = Batch::new(key(b"one"), layout(), Vec::new());
-        b.insert(2, key(b"a")).unwrap();
-        b.insert(7, key(b"b")).unwrap();
+        let mut b = Batch::new(0, layout(), Vec::new());
+
+        b.insert(2, Bytes::from_static(b"a")).unwrap();
+        b.insert(7, Bytes::from_static(b"b")).unwrap();
+
         let ptr = b.received.as_ptr();
         let (_, recycled) = b.take().unwrap();
-        let b = Batch::new(key(b"two"), layout(), recycled);
+
+        let b = Batch::new(1, layout(), recycled);
+
+        assert_eq!(b.exchange_id(), 1);
         assert_eq!(b.received.as_ptr(), ptr);
         assert!(b.received.iter().all(Option::is_none));
         assert!(!b.is_complete());
@@ -288,51 +281,89 @@ mod tests {
 
     #[test]
     fn empty_batch_completes() {
-        let b = Batch::new(key(b"k"), Arc::new(PeerLayout::new(Vec::new())), Vec::new());
+        let b = Batch::new(0, Arc::new(PeerLayout::new(Vec::new())), Vec::new());
+
         assert!(b.is_complete());
         assert!(b.take().unwrap().0.is_empty());
     }
 
     #[test]
-    fn early_validation_does_not_destroy_acknowledged_data() {
-        let mut e = EarlyMessages::new(8, 1024);
-        e.insert(key(b"k"), 2, key(b"a")).unwrap();
-        e.insert(key(b"k"), 7, key(b"b")).unwrap();
-        let wrong = Arc::new(PeerLayout::new(vec![(2, "B".into())]));
-        let mut b = Batch::new(key(b"k"), wrong, Vec::new());
-        assert!(e.fill_batch(&mut b).is_err());
-        assert_eq!(e.count, 2);
-        assert_eq!(e.bytes, 2);
-        let mut b = Batch::new(key(b"k"), layout(), b.recycle());
+    fn early_message_limits_and_duplicates() {
+        let mut e = EarlyMessages::new(2, 5);
+
+        assert_eq!(e.insert(0, 2, Bytes::from_static(b"123")), Ok(()));
+
+        // Duplicate message from the same peer.
+        assert!(e.insert(0, 2, Bytes::from_static(b"duplicate")).is_err());
+
+        // Only one early message per peer is allowed.
+        assert!(e.insert(1, 2, Bytes::new()).is_err());
+
+        // Byte budget exceeded.
+        assert!(e.insert(0, 7, Bytes::from_static(b"456")).is_err());
+
+        assert_eq!(e.insert(0, 7, Bytes::from_static(b"4")), Ok(()));
+
+        // Message count budget exceeded.
+        assert!(e.insert(0, 8, Bytes::new()).is_err());
+
+        assert_eq!((e.count, e.bytes), (2, 4));
+
+        let mut b = Batch::new(0, layout(), Vec::new());
+
         e.fill_batch(&mut b).unwrap();
+
         assert!(b.is_complete());
         assert_eq!((e.count, e.bytes), (0, 0));
+
+        let (r, _) = b.take().unwrap();
+
+        assert_eq!(&r["B"][..], b"123");
+        assert_eq!(&r["C"][..], b"4");
     }
 
     #[test]
-    fn early_limits_duplicates_and_unordered_keys() {
-        let mut e = EarlyMessages::new(2, 5);
-        assert_eq!(e.insert(key(b"z"), 2, key(b"123")), Ok(true));
-        assert_eq!(e.insert(key(b"z"), 2, key(b"duplicate")), Ok(false));
-        assert!(e.insert(key(b"next"), 2, Bytes::new()).is_err());
-        assert!(e.insert(key(b"z"), 7, key(b"456")).is_err());
-        e.insert(key(b"a"), 7, key(b"4")).unwrap();
-        assert!(e.insert(key(b"c"), 8, Bytes::new()).is_err());
-        let mut b = Batch::new(key(b"z"), layout(), Vec::new());
-        e.fill_batch(&mut b).unwrap();
+    fn early_message_exchange_id_must_match_batch() {
+        let mut e = EarlyMessages::new(8, 1024);
+
+        e.insert(1, 2, Bytes::from_static(b"a")).unwrap();
+
+        let mut b = Batch::new(0, layout(), Vec::new());
+
+        assert!(e.check_batch(&b).is_err());
+        assert!(e.fill_batch(&mut b).is_err());
+
         assert_eq!((e.count, e.bytes), (1, 1));
-        e.remove_peer(7);
+        assert!(!b.has_received(2));
+
+        let mut b = Batch::new(1, layout(), Vec::new());
+
+        e.fill_batch(&mut b).unwrap();
+
+        assert!(b.has_received(2));
+        assert!(!b.is_complete());
         assert_eq!((e.count, e.bytes), (0, 0));
     }
 
     #[test]
-    fn completed_keys_remain_bounded() {
-        let mut h = CompletedKeys::new(2);
-        h.insert(key(b"z"));
-        h.insert(key(b"a"));
-        h.insert(key(b"z"));
-        h.insert(key(b"q"));
-        assert!(!h.contains(&key(b"z")));
-        assert!(h.contains(&key(b"a")) && h.contains(&key(b"q")));
+    fn early_message_must_not_duplicate_received_data() {
+        let mut e = EarlyMessages::new(8, 1024);
+
+        e.insert(0, 2, Bytes::from_static(b"early")).unwrap();
+
+        let mut b = Batch::new(0, layout(), Vec::new());
+
+        b.insert(2, Bytes::from_static(b"received")).unwrap();
+
+        assert!(e.check_batch(&b).is_err());
+        assert!(e.fill_batch(&mut b).is_err());
+
+        assert_eq!((e.count, e.bytes), (1, 5));
+
+        b.insert(7, Bytes::from_static(b"other")).unwrap();
+
+        let (r, _) = b.take().unwrap();
+
+        assert_eq!(&r["B"][..], b"received");
     }
 }

@@ -58,20 +58,18 @@ class Network:
         TCP endpoints for this node and every neighbor, e.g.
         ``{"0": "tcp://node-0:5000", "1": "tcp://node-1:5000"}``.
         When provided, disables UDP discovery and uses the configured
-        addresses for initial connections and reconnection attempts.
+        addresses for initial connection attempts.
         When ``None``, neighbors are discovered through UDP scouting.
 
     interface : str | None, optional
         Network interface used for UDP discovery and TCP communication,
-        e.g. ``"wlan1"``. The interface must have exactly one IPv4
-        address. When ``None``, the operating system selects the interface.
+        e.g. ``"wlan1"``. The interface must have exactly one IPv4 address.
+        Interface selection uses IPv4 binding rather than direct device
+        binding. When ``None``, the operating system selects the interface.
 
     max_message_size : int, optional
-        Maximum encoded DATA frame size in bytes. Defaults to 64 MiB.
-
-    max_unacked_bytes : int, optional
-        Maximum unacknowledged DATA retained per neighbor in bytes.
-        Defaults to 128 MiB.
+        Maximum encoded DATA frame size in bytes, excluding the TCP length
+        prefix. Defaults to 64 MiB.
 
     max_early_bytes : int, optional
         Maximum future-exchange DATA buffered in total in bytes.
@@ -79,9 +77,19 @@ class Network:
 
     Notes
     -----
-    The cache byte limits must each be at least ``max_message_size``.
+    ``max_early_bytes`` must be at least ``max_message_size``.
+
     Exchange IDs are generated internally by Rust. Neighboring nodes must
     perform compatible exchanges in the same logical order.
+
+    Initial connection attempts are retried automatically in automatic
+    discovery and static endpoint modes. The peer set is fixed once
+    communication begins.
+
+    The network follows a fail-fast design. Established connection failures
+    and failed submitted exchanges invalidate the current session. No
+    transparent reconnection or message replay is performed. Recovery
+    must be coordinated by the application.
     """
 
     def __init__(
@@ -95,7 +103,6 @@ class Network:
         peer_endpoints: Mapping[str, str] | None = None,
         interface: str | None = None,
         max_message_size: int = 64 * 1024 * 1024,
-        max_unacked_bytes: int = 128 * 1024 * 1024,
         max_early_bytes: int = 128 * 1024 * 1024,
     ) -> None:
         self._node_id = node_id
@@ -114,7 +121,6 @@ class Network:
             peer_endpoints=peer_endpoints_,
             interface=interface,
             max_message_size=max_message_size,
-            max_unacked_bytes=max_unacked_bytes,
             max_early_bytes=max_early_bytes,
         )
 
@@ -138,7 +144,7 @@ class Network:
         self._core.wait_connected(timeout=timeout)
 
     def connect(self, peer_id: str, address: str) -> None:
-        """Manually connect to a neighbor (usually unnecessary in either mode)."""
+        """Manually connect to a neighbor before the first exchange."""
         self._core.connect(peer_id, address)
 
     def peers(self) -> list[str]:
@@ -146,6 +152,20 @@ class Network:
         return self._core.peers()
 
     def close(self, timeout: float = 5.0) -> None:
+        """
+        Close the network and release its resources.
+
+        By default, perform a graceful FINISH handshake with all neighbors.
+        Normal shutdown requires neighboring nodes to complete the same
+        number of exchanges.
+
+        Inactive, failed, or incompletely initialized sessions are closed
+        without a FINISH handshake.
+
+        Set ``timeout=0`` to stop immediately.
+
+        Resources are released even if graceful shutdown fails or times out.
+        """
         try:
             if timeout != 0:
                 self._core.drain(timeout=timeout)
@@ -211,9 +231,13 @@ class Network:
 
         ``copy=False`` borrows the prepared NumPy payload instead of creating
         an independent Rust send snapshot. The submitted storage must not be
-        modified (including through aliases or reused Transform buffers) while
-        background send/replay may still access it. Exchange return or timeout
-        does not signal that this storage is free to overwrite.
+        modified (including through aliases or reused Transform buffers)
+        while background writers may still access it.
+
+        Exchange return or timeout does not signal that this storage is
+        free to overwrite.
+
+        A failed submitted exchange invalidates the current session.
         """
         meta, payload = self._prepare(state)
         incoming = self._core.exchange_array(
@@ -237,10 +261,13 @@ class Network:
         With ``copy=False``, the Rust sender borrows each prepared NumPy
         payload instead of copying it into an owned frame. The submitted
         memory (including aliases or shared Transform buffers) must remain
-        unchanged until its background send/replay references are released.
+        unchanged while background writers may still access it.
+
         Returning or timing out does not certify buffer release. Use newly
         allocated arrays for subsequent updates, or retain ``copy=True``
         when the original storage may be overwritten.
+
+        A failed submitted exchange invalidates the current session.
         """
         expected = set(self._neighbors)
         provided = set(state_map)

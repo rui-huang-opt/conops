@@ -6,7 +6,7 @@
 
 It provides two communication implementations:
 
-- **`Network`** — a Rust-backed TCP implementation with neighbor discovery, automatic exchange IDs, acknowledgment-based message tracking, and connection recovery.
+- **`Network`** — a Rust-backed TCP implementation with neighbor discovery, automatic exchange IDs, fail-fast communication, and graceful shutdown.
 - **`LiteNetwork`** — the original Python/ZeroMQ-based implementation, retained for lightweight experiments, backward compatibility, and reproducibility of earlier research results.
 
 Both implementations provide a similar interface for exchanging NumPy arrays and performing common consensus operations.
@@ -104,7 +104,7 @@ try:
     network.wait_connected(timeout=30)
 
     for k in range(50):
-        x = x - alpha * network.laplacian(x)
+        x = x - alpha * network.laplacian(x, timeout=30)
 
 finally:
     network.close()
@@ -189,15 +189,31 @@ The following sections describe the behavior of the Rust-backed `Network`.
 
 Exchange IDs are assigned automatically. No explicit `key` argument is required or supported.
 
-Each successful communication operation advances the internal exchange ID. Participating neighbors must invoke matching communication operations in the same logical order.
+Each completed exchange advances the internal exchange ID. Participating neighbors must perform compatible exchanges in the same logical order.
 
-If an exchange fails, the exchange session is invalidated. Close and restart the network before beginning a new session.
+### Failure Handling
+
+Initial connection attempts are retried automatically. Once a connection is established, communication follows a fail-fast design.
+
+Established connection failures, protocol errors, and failed submitted exchanges invalidate the current session. No transparent reconnection or message replay is performed.
+
+Local input validation errors before submission do not consume exchange IDs or invalidate the session.
+
+All four communication operations support an optional `timeout` parameter:
+
+```python
+received = network.exchange(x, timeout=30)
+```
+
+By default, `timeout=None` allows an exchange to wait indefinitely. Specifying a timeout is recommended when bounded waiting is required, since some network failures may not immediately result in a TCP disconnection.
+
+After a session failure, the application must coordinate a new communication session across the participating nodes.
 
 ### Copy Behavior
 
 All four communication operations support an optional `copy` parameter.
 
-By default, `copy=True` creates a snapshot of the outgoing payload for transmission and potential retransmission.
+By default, `copy=True` creates an independent snapshot of the outgoing payload for transmission.
 
 Setting `copy=False` avoids this additional payload copy and may reduce memory overhead:
 
@@ -206,7 +222,7 @@ network.exchange(x, copy=False)
 network.laplacian(x, copy=False)
 ```
 
-With `copy=False`, the underlying payload must remain unchanged while the communication backend may still use it, potentially even after the exchange returns.
+With `copy=False`, the underlying payload must remain unchanged while the communication backend may still use it. Neither exchange completion nor timeout guarantees that the outgoing buffer is no longer in use.
 
 Out-of-place updates are generally compatible with this requirement:
 
@@ -225,21 +241,29 @@ Use the default `copy=True` when payload immutability cannot be guaranteed. Avoi
 
 ### Graceful Shutdown
 
-By default, `close()` attempts to drain unacknowledged outgoing DATA messages and locally queued acknowledgments before stopping the communication backend.
+By default, `close()` performs a graceful shutdown by exchanging FINISH messages with all neighbors after previously queued DATA messages have been sent.
 
 ```python
 network.close(timeout=5.0)
 ```
 
-If the drain cannot complete within the specified timeout, an exception may be raised, but the backend is still closed.
+Normal shutdown requires neighboring nodes to complete the same number of exchanges and participate in the FINISH handshake. Nodes do not need to call `close()` simultaneously, and no additional synchronization barrier is required.
 
-To stop immediately without draining pending messages:
+Inactive, already closed, failed, or incompletely initialized sessions skip the FINISH handshake and release their resources directly.
+
+If graceful shutdown fails or times out, an exception is raised, but the backend is still closed.
+
+To stop immediately without performing the FINISH handshake:
 
 ```python
 network.close(timeout=0)
 ```
 
-Graceful shutdown reduces the risk of losing pending messages during normal termination but does not guarantee delivery in the event of process crashes, permanent connection failures, or other unrecoverable communication errors.
+This option can be used to abort an active session or clean up after an application error.
+
+### Protocol Compatibility
+
+The current TCP protocol is incompatible with earlier acknowledgment-based versions of `Network`. All participating nodes must use compatible versions of ConOps.
 
 ## LiteNetwork
 
@@ -262,8 +286,8 @@ finally:
     network.close()
 ```
 
-`LiteNetwork` does not provide explicit exchange IDs, application-level acknowledgments, or message replay mechanisms.
+`LiteNetwork` does not provide exchange ID tracking, application-level acknowledgments, message replay, or a FINISH handshake.
 
 Outgoing payloads use `copy=False`. ZeroMQ may continue accessing the underlying buffers after an exchange returns, so in-place modifications and buffer reuse may be unsafe.
 
-The Rust-backed `Network` is recommended for new applications requiring stronger communication reliability. `LiteNetwork` remains available for lightweight experiments and reproduction of earlier research results.
+The Rust-backed `Network` is recommended for new applications. `LiteNetwork` remains available for lightweight experiments and reproduction of earlier research results.
