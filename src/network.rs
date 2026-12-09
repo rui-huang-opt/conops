@@ -1,14 +1,10 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     ffi::{c_int, c_void},
     future, io,
     net::Ipv4Addr,
     ptr,
-    sync::{
-        Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::{Arc, Mutex, MutexGuard, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -23,14 +19,15 @@ use pyo3::{
     types::{PyBytes, PyDict, PyMemoryView, PyTuple},
 };
 use tokio::{
+    io::AsyncWriteExt,
     net::{TcpListener, TcpSocket, TcpStream, tcp::OwnedReadHalf, tcp::OwnedWriteHalf},
-    sync::{Notify, mpsc as async_mpsc, oneshot},
+    sync::{mpsc as async_mpsc, oneshot},
     task::JoinHandle,
     time::{MissedTickBehavior, interval, timeout},
 };
 
 use crate::discovery::Discovery;
-use crate::exchange::{Batch, CompletedKeys, EarlyMessages, PeerIndex, PeerLayout};
+use crate::exchange::{Batch, EarlyMessages, PeerIndex, PeerLayout};
 use crate::message;
 use crate::tcp::{FrameReader, recv_message, send_message, send_message_parts};
 
@@ -38,51 +35,41 @@ const HELLO_MAX_SIZE: usize = 1024;
 const DEFAULT_MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 const SEND_QUEUE_SIZE: usize = 32;
 const EVENT_QUEUE_SIZE: usize = 64;
+
 // Drain only already-ready events, without delaying the first message.
 const EVENT_BATCH_LIMIT: usize = 16;
-// Defensive bound for deferred ACK keys; normal sequential peers need far fewer.
-const MAX_DEFERRED_ACKS: usize = 128;
+
 const EARLY_MAX_MESSAGES: usize = 128;
-const COMPLETED_MAX_KEYS: usize = 128;
 const DEFAULT_MAX_EARLY_BYTES: usize = 128 * 1024 * 1024;
+
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(2);
 const CONNECT_RETRY_INTERVAL: Duration = Duration::from_secs(2);
-// Per-neighbor unacknowledged DATA is bounded (shared frames, no replay copy).
-const MAX_UNACKED_MESSAGES: usize = 4;
-const DEFAULT_MAX_UNACKED_BYTES: usize = 128 * 1024 * 1024;
-const EXCHANGE_KEY_SIZE: usize = std::mem::size_of::<u64>();
 
 /// Limits are per Network instance, not global process settings.
 #[derive(Clone, Copy)]
 struct NetworkConfig {
     max_message_size: usize,
-    max_unacked_bytes: usize,
     max_early_bytes: usize,
 }
 
 impl NetworkConfig {
     fn validate(&self) -> PyResult<()> {
-        // DATA frames have a fixed 8-byte exchange ID and a 4-byte metadata length.
-        // TCP framing uses a 32-bit length.
-        if self.max_message_size < message::HEADER_SIZE + EXCHANGE_KEY_SIZE + 4
+        if self.max_message_size < message::HEADER_SIZE + 4
             || self.max_message_size > u32::MAX as usize
         {
             return Err(PyValueError::new_err(
-                "max_message_size must be between 15 and 4294967295 bytes",
+                "max_message_size must be between 13 and 4294967295 bytes",
             ));
         }
-        if self.max_unacked_bytes < self.max_message_size {
-            return Err(PyValueError::new_err(
-                "max_unacked_bytes must be >= max_message_size",
-            ));
-        }
+
         if self.max_early_bytes < self.max_message_size {
             return Err(PyValueError::new_err(
                 "max_early_bytes must be >= max_message_size",
             ));
         }
+
         Ok(())
     }
 }
@@ -161,12 +148,12 @@ enum Command {
         reply: mpsc::Sender<Vec<String>>,
     },
     Exchange {
-        key: Bytes,
+        exchange_id: u64,
         data: ExchangeData,
         reply: ExchangeReply,
     },
     CancelExchange {
-        key: Bytes,
+        exchange_id: u64,
     },
     Drain {
         deadline: Instant,
@@ -176,21 +163,11 @@ enum Command {
 
 // Owned frames keep the existing copy=True / broadcast representation.
 // Borrowed frames keep their actual Python exporter alive through a private
-// memoryview. Clones share one owner through Arc, including during replay.
+// memoryview. Clones share one owner through Arc.
 #[derive(Clone)]
 enum DataFrame {
     Owned(Bytes),
     Borrowed(Arc<BorrowedFrame>),
-}
-
-impl DataFrame {
-    fn len(&self) -> usize {
-        match self {
-            Self::Owned(frame) => frame.len(),
-            // Construction checked this sum against max_message_size / u32.
-            Self::Borrowed(frame) => frame.head.len() + frame.payload_len,
-        }
-    }
 }
 
 impl From<Bytes> for DataFrame {
@@ -232,7 +209,7 @@ impl BorrowedFrame {
     /// # Safety
     /// `payload` must be the contiguous byte storage exported by `object`.
     /// Its contents and address must not change, even via an alias, until all
-    /// queue, writer, and unacknowledged/replay references have been released.
+    /// queue and writer references have been released.
     unsafe fn new(head: Bytes, object: &Bound<'_, PyAny>, payload: &[u8]) -> PyResult<Self> {
         let owner = PyMemoryView::from(object)?.unbind();
         Ok(Self {
@@ -383,94 +360,42 @@ fn start_connect(
 }
 
 enum PeerEvent {
-    Ack {
-        peer: PeerIndex,
-        session: u64,
-        key: Bytes,
-    },
     Data {
         peer: PeerIndex,
         session: u64,
-        key: Bytes,
+        exchange_id: u64,
         data: Bytes,
+    },
+    Finish {
+        peer: PeerIndex,
+        session: u64,
+        next_id: u64,
+    },
+    FinishSent {
+        peer: PeerIndex,
+        session: u64,
     },
     Closed {
         peer: PeerIndex,
         session: u64,
         reason: String,
     },
-    DrainFlushed {
-        peer: PeerIndex,
-        session: u64,
-        id: u64,
-    },
 }
 
-// DATA retains an owned snapshot or a borrowed exporter; ACKs are unchanged.
+// DATA retains an owned snapshot or a borrowed exporter.
 enum Outbound {
     Data(DataFrame),
-    Ack(Bytes),
-    // Local queue marker: never sent over TCP.
-    DrainFlush(u64),
-}
-
-#[derive(Default)]
-struct AckBacklog {
-    deferred: VecDeque<Bytes>,
-    capacity_waiting: Arc<AtomicBool>,
-}
-
-impl AckBacklog {
-    fn queue(&mut self, sender: &async_mpsc::Sender<Outbound>, key: Bytes) -> Result<(), String> {
-        // Coalesce duplicates only in the unsent ACK backlog, not DATA messages.
-        if !self.deferred.iter().any(|old| old == &key) {
-            if self.deferred.len() >= MAX_DEFERRED_ACKS {
-                return Err("Deferred ACK key budget exceeded".into());
-            }
-            self.deferred.push_back(key);
-        }
-        self.flush(sender)
-    }
-
-    fn flush(&mut self, sender: &async_mpsc::Sender<Outbound>) -> Result<(), String> {
-        while let Some(key) = self.deferred.pop_front() {
-            match sender.try_send(Outbound::Ack(key)) {
-                Ok(()) => {}
-                Err(async_mpsc::error::TrySendError::Closed(_)) => {
-                    return Err("Peer writer has stopped".into());
-                }
-                Err(async_mpsc::error::TrySendError::Full(frame)) => {
-                    // Register the need for a wakeup, then retry once. This also
-                    // closes the pop-before-registration race with a writer.
-                    self.capacity_waiting.store(true, Ordering::Release);
-                    match sender.try_send(frame) {
-                        Ok(()) => {}
-                        Err(async_mpsc::error::TrySendError::Closed(_)) => {
-                            return Err("Peer writer has stopped".into());
-                        }
-                        Err(async_mpsc::error::TrySendError::Full(Outbound::Ack(key))) => {
-                            self.deferred.push_front(key);
-                            return Ok(()); // backpressure, NOT a broken TCP connection
-                        }
-                        Err(async_mpsc::error::TrySendError::Full(
-                            Outbound::Data(_) | Outbound::DrainFlush(_),
-                        )) => {
-                            unreachable!("only ACKs are retried here");
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
+    Finish(u64),
 }
 
 struct PeerConnection {
     sender: async_mpsc::Sender<Outbound>,
-    acknowledgments: AckBacklog,
     reader: JoinHandle<()>,
     writer: JoinHandle<()>,
     session: u64,
+    next_recv_id: u64,
+    received_finish: Option<u64>,
+    finish_sent: bool,
 }
 
 /// Stable names/indices plus the currently live sessions. The fixed layout is
@@ -545,67 +470,24 @@ struct PendingExchange {
     reply: ExchangeReply,
 }
 
-/// Graceful shutdown only: normal exchange latency and completion are unchanged.
+/// Terminal operation for graceful session shutdown.
 struct DrainRequest {
-    id: u64,
     deadline: Instant,
     reply: Reply,
-    // None: wait for outbound DATA ACKs; Some: await per-writer markers.
-    waiting: Option<HashMap<PeerIndex, u64>>,
-}
-
-/// Messages not yet ACKed by this neighbor. Preserve the send order on replay.
-/// Only a few frames are retained; a VecDeque keeps this simpler than two maps.
-#[derive(Default)]
-struct UnackedMessages {
-    frames: VecDeque<(Bytes, DataFrame)>,
-    bytes: usize,
-}
-
-impl UnackedMessages {
-    fn check_capacity(
-        &self,
-        key: &Bytes,
-        frame_size: usize,
-        max_unacked_bytes: usize,
-    ) -> Result<(), String> {
-        if self.frames.iter().any(|(stored, _)| stored == key) {
-            return Err("Exchange key is already awaiting ACK".into());
-        }
-        if self.frames.len() >= MAX_UNACKED_MESSAGES
-            || frame_size > max_unacked_bytes.saturating_sub(self.bytes)
-        {
-            return Err("Unacknowledged message cache full".into());
-        }
-        Ok(())
-    }
-
-    // Caller must have passed check_capacity() on the same event-loop iteration.
-    fn insert(&mut self, key: Bytes, frame: impl Into<DataFrame>) {
-        let frame = frame.into();
-        self.bytes += frame.len();
-        self.frames.push_back((key, frame));
-    }
-
-    fn acknowledge(&mut self, key: &Bytes) {
-        if let Some(index) = self.frames.iter().position(|(stored, _)| stored == key) {
-            let (_, frame) = self.frames.remove(index).expect("checked index");
-            self.bytes -= frame.len();
-        }
-    }
+    next_id: u64,
 }
 
 async fn handshake(mut stream: TcpStream, my_id: &str) -> io::Result<(String, TcpStream)> {
     stream.set_nodelay(true)?;
     // The DATA/ACK frame layout changed: reject peers speaking the old protocol.
-    let hello = format!("HELLO2 {my_id}");
+    let hello = format!("HELLO3 {my_id}");
     send_message(&mut stream, hello.as_bytes(), HELLO_MAX_SIZE).await?;
 
     let buffer = recv_message(&mut stream, HELLO_MAX_SIZE).await?;
     let text = std::str::from_utf8(&buffer)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid UTF-8 in HELLO"))?;
     let peer_id = text
-        .strip_prefix("HELLO2 ")
+        .strip_prefix("HELLO3 ")
         .filter(|id| !id.is_empty() && !id.contains(char::is_whitespace))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid HELLO"))?;
 
@@ -618,8 +500,7 @@ async fn handshake(mut stream: TcpStream, my_id: &str) -> io::Result<(String, Tc
     Ok((peer_id.to_owned(), stream))
 }
 
-// The buffered reader lives for the entire session.
-// It is never recreated between frames and never cancelled by a per-exchange timeout.
+// The buffered reader lives for the entire TCP session.
 async fn read_peer(
     reader: OwnedReadHalf,
     peer: PeerIndex,
@@ -628,20 +509,37 @@ async fn read_peer(
     events: async_mpsc::Sender<PeerEvent>,
 ) {
     let mut reader = FrameReader::new(reader);
+
     loop {
         let received = async {
             let frame = reader.recv(max_message_size).await?;
             message::decode(frame)
         }
         .await;
+
         let event = match received {
-            Ok(message::Message::Data { key, payload }) => PeerEvent::Data {
+            Ok(message::Message::Data {
+                exchange_id,
+                payload,
+            }) => PeerEvent::Data {
                 peer,
                 session,
-                key,
+                exchange_id,
                 data: payload,
             },
-            Ok(message::Message::Ack { key }) => PeerEvent::Ack { peer, session, key },
+
+            Ok(message::Message::Finish { next_id }) => {
+                let _ = events
+                    .send(PeerEvent::Finish {
+                        peer,
+                        session,
+                        next_id,
+                    })
+                    .await;
+
+                return;
+            }
+
             Err(err) => {
                 let _ = events
                     .send(PeerEvent::Closed {
@@ -650,9 +548,11 @@ async fn read_peer(
                         reason: err.to_string(),
                     })
                     .await;
+
                 return;
             }
         };
+
         if events.send(event).await.is_err() {
             return;
         }
@@ -666,43 +566,44 @@ async fn write_peer(
     session: u64,
     max_message_size: usize,
     events: async_mpsc::Sender<PeerEvent>,
-    capacity_waiting: Arc<AtomicBool>,
-    capacity_changed: Arc<Notify>,
 ) {
-    // Small ACK storage is reused; owned DATA keeps its original send path.
-    let mut ack_buffer = [0u8; message::ACK_BUFFER_SIZE];
     while let Some(frame) = outbound.recv().await {
-        if capacity_waiting.load(Ordering::Acquire)
-            && capacity_waiting.swap(false, Ordering::AcqRel)
-        {
-            capacity_changed.notify_one();
-        }
         let result = match frame {
             Outbound::Data(DataFrame::Owned(data)) => {
                 send_message(&mut writer, &data, max_message_size).await
             }
+
             Outbound::Data(DataFrame::Borrowed(frame)) => {
-                // The writer holds its Arc during the entire asynchronous write;
-                // ACK can only drop the cache's independent reference.
                 send_message_parts(&mut writer, &frame.head, frame.payload(), max_message_size)
                     .await
             }
-            Outbound::Ack(key) => match message::encode_ack_into(&key, &mut ack_buffer) {
-                Ok(data) => send_message(&mut writer, data, max_message_size).await,
-                Err(err) => Err(err),
-            },
-            Outbound::DrainFlush(id) => {
-                // All frames before this marker have completed write_all().
-                if events
-                    .send(PeerEvent::DrainFlushed { peer, session, id })
-                    .await
-                    .is_err()
-                {
-                    return;
+
+            Outbound::Finish(next_id) => {
+                let frame = message::encode_finish(next_id);
+
+                let result = async {
+                    send_message(&mut writer, &frame, max_message_size).await?;
+
+                    writer.shutdown().await
                 }
-                Ok(())
+                .await;
+
+                let event = match result {
+                    Ok(()) => PeerEvent::FinishSent { peer, session },
+
+                    Err(err) => PeerEvent::Closed {
+                        peer,
+                        session,
+                        reason: err.to_string(),
+                    },
+                };
+
+                let _ = events.send(event).await;
+
+                return;
             }
         };
+
         if let Err(err) = result {
             let _ = events
                 .send(PeerEvent::Closed {
@@ -711,6 +612,7 @@ async fn write_peer(
                     reason: err.to_string(),
                 })
                 .await;
+
             return;
         }
     }
@@ -723,7 +625,6 @@ fn register_peer(
     next_session: &mut u64,
     max_message_size: usize,
     events: &async_mpsc::Sender<PeerEvent>,
-    capacity_changed: &Arc<Notify>,
     established: Established,
 ) -> Option<PeerIndex> {
     let Established {
@@ -732,7 +633,9 @@ fn register_peer(
         outgoing,
         reply,
     } = established;
+
     let mut registered = None;
+
     let result = if expected.is_some_and(|allowed| !allowed.contains(&peer_id)) {
         Err(format!("Peer {peer_id} is not in configured neighbors"))
     } else if outgoing != (node_id < peer_id.as_str()) {
@@ -741,11 +644,13 @@ fn register_peer(
         Err(format!("Duplicate connection: {peer_id}"))
     } else {
         let index = peers.intern(&peer_id);
+
         *next_session += 1;
         let session = *next_session;
+
         let (reader, writer) = stream.into_split();
         let (sender, outbound) = async_mpsc::channel(SEND_QUEUE_SIZE);
-        let acknowledgments = AckBacklog::default();
+
         let reader_task = tokio::spawn(read_peer(
             reader,
             index,
@@ -753,6 +658,7 @@ fn register_peer(
             max_message_size,
             events.clone(),
         ));
+
         let writer_task = tokio::spawn(write_peer(
             writer,
             outbound,
@@ -760,258 +666,240 @@ fn register_peer(
             session,
             max_message_size,
             events.clone(),
-            acknowledgments.capacity_waiting.clone(),
-            capacity_changed.clone(),
         ));
+
         peers.live.insert(
             index,
             PeerConnection {
                 sender,
-                acknowledgments,
                 reader: reader_task,
                 writer: writer_task,
                 session,
+                next_recv_id: 0,
+                received_finish: None,
+                finish_sent: false,
             },
         );
+
         peers.refresh_manual_layout();
+
         registered = Some(index);
+
         info!("[{node_id}] Connected to {peer_id}");
+
         Ok(())
     };
+
     if let Some(reply) = reply {
         let _ = reply.send(result);
     }
-    registered
-}
 
-fn fail_exchange(
-    pending: &mut Option<PendingExchange>,
-    completed: &mut CompletedKeys,
-    recycled_slots: &mut Vec<Option<Bytes>>,
-    reason: String,
-) {
-    if let Some(active) = pending.take() {
-        completed.insert(active.batch.key().clone());
-        *recycled_slots = active.batch.recycle();
-        let _ = active.reply.send(Err(reason));
-    }
+    registered
 }
 
 fn complete_exchange(
     pending: &mut Option<PendingExchange>,
-    completed: &mut CompletedKeys,
+    next_exchange_id: &mut u64,
     recycled_slots: &mut Vec<Option<Bytes>>,
-) {
-    if pending
+) -> Result<(), String> {
+    if !pending
         .as_ref()
         .is_some_and(|active| active.batch.is_complete())
     {
-        let active = pending.take().expect("checked pending exchange");
-        completed.insert(active.batch.key().clone());
-        let (results, slots) = active.batch.take().expect("checked complete batch");
-        *recycled_slots = slots;
-        let _ = active.reply.send(Ok(results));
+        return Ok(());
     }
+
+    let active = pending.take().expect("checked pending exchange");
+
+    debug_assert_eq!(active.batch.exchange_id(), *next_exchange_id);
+
+    let (results, slots) = active.batch.take().expect("checked complete batch");
+
+    *recycled_slots = slots;
+    *next_exchange_id += 1;
+
+    active
+        .reply
+        .send(Ok(results))
+        .map_err(|_| "Exchange caller stopped waiting".to_owned())
 }
 
-/// Nonblocking progress: it must never wait on an mpsc queue from the network loop.
-fn progress_drain(
-    drain: &mut DrainRequest,
-    peers: &PeerConnections,
-    unacked: &HashMap<PeerIndex, UnackedMessages>,
-    capacity_changed: &Notify,
-) -> Result<bool, String> {
-    if let Some(waiting) = drain.waiting.as_mut() {
-        let mut departed = Vec::new();
-
-        for (&index, &session) in waiting.iter() {
-            match peers.live.get(&index) {
-                Some(peer) if peer.session == session => {}
-
-                Some(_) => {
-                    return Err(format!(
-                        "Peer {} changed TCP session during drain",
-                        peers.ids[index]
-                    ));
-                }
-
-                None => {
-                    // All outgoing DATA must have been acknowledged before
-                    // entering this phase. A departed peer no longer needs
-                    // additional ACK writes from this node.
-                    if unacked
-                        .get(&index)
-                        .is_some_and(|messages| !messages.frames.is_empty())
-                    {
-                        return Err(format!(
-                            "Peer {} disconnected with unacknowledged DATA",
-                            peers.ids[index]
-                        ));
-                    }
-
-                    departed.push(index);
-                }
-            }
-        }
-
-        for index in departed {
-            waiting.remove(&index);
-        }
-
-        return Ok(waiting.is_empty());
-    }
-
-    // An ACK proves the peer has accepted our DATA. Still keep readers alive
-    // so that receiving and acknowledging the peer's DATA can proceed.
-    if unacked.values().any(|pending| !pending.frames.is_empty())
-        || peers
-            .live
-            .values()
-            .any(|peer| !peer.acknowledgments.deferred.is_empty())
-    {
-        return Ok(false);
-    }
-
-    // Insert one marker behind every queued ACK. Reserve all permits before
-    // inserting any markers, so queue pressure cannot create a partial phase.
+fn queue_finish(peers: &PeerConnections, next_id: u64) -> Result<(), String> {
     let mut permits = Vec::with_capacity(peers.live.len());
+
     for (&index, peer) in &peers.live {
-        match peer.sender.try_reserve() {
-            Ok(permit) => permits.push((index, peer.session, permit)),
-            Err(async_mpsc::error::TrySendError::Closed(_)) => {
-                return Err(format!(
-                    "Peer {} writer stopped during drain",
-                    peers.ids[index]
-                ));
-            }
-            Err(async_mpsc::error::TrySendError::Full(_)) => {
-                // The writer will wake the network loop on available capacity.
-                // Retry once after registering to avoid a lost wakeup.
-                peer.acknowledgments
-                    .capacity_waiting
-                    .store(true, Ordering::Release);
-                if let Ok(permit) = peer.sender.try_reserve() {
-                    drop(permit);
-                    capacity_changed.notify_one();
-                }
-                return Ok(false);
-            }
+        if peer.next_recv_id != next_id {
+            return Err(format!(
+                "Cannot finish: exchange count mismatch with {}",
+                peers.ids[index]
+            ));
         }
+
+        if peer.received_finish.is_some_and(|id| id != next_id) {
+            return Err(format!(
+                "Final exchange count mismatch with {}",
+                peers.ids[index]
+            ));
+        }
+
+        let permit = peer
+            .sender
+            .try_reserve()
+            .map_err(|err| format!("Cannot queue FINISH to {}: {err}", peers.ids[index]))?;
+
+        permits.push(permit);
     }
-    let mut waiting = HashMap::with_capacity(permits.len());
-    for (index, session, permit) in permits {
-        waiting.insert(index, session);
-        permit.send(Outbound::DrainFlush(drain.id));
+
+    for permit in permits {
+        permit.send(Outbound::Finish(next_id));
     }
-    let finished = waiting.is_empty();
-    drain.waiting = Some(waiting);
-    Ok(finished)
+
+    Ok(())
 }
 
-fn disconnect_peer(node_id: &str, peers: &mut PeerConnections, index: PeerIndex, reason: &str) {
-    if let Some(peer) = peers.live.remove(&index) {
-        peer.reader.abort();
-        peer.writer.abort();
-        peers.refresh_manual_layout();
-        // Pending batch, early data, stable index and unacked DATA all survive.
-        // Deferred ACKs may be regenerated if the peer replays its DATA.
-        info!(
-            "[{node_id}] Disconnected from {}: {reason}",
-            peers.ids[index]
-        );
-    }
+fn drain_complete(drain: &DrainRequest, peers: &PeerConnections) -> bool {
+    peers
+        .live
+        .values()
+        .all(|peer| peer.finish_sent && peer.received_finish == Some(drain.next_id))
 }
 
 fn handle_peer_event(
     event: PeerEvent,
-    node_id: &str,
     peers: &mut PeerConnections,
-    unacked: &mut HashMap<PeerIndex, UnackedMessages>,
     early: &mut EarlyMessages,
     pending: &mut Option<PendingExchange>,
-    completed: &mut CompletedKeys,
+    next_exchange_id: &mut u64,
     recycled_slots: &mut Vec<Option<Bytes>>,
-    draining: &mut Option<DrainRequest>,
-) {
+    quiescing: bool,
+) -> Result<(), String> {
+    let (peer, session) = match &event {
+        PeerEvent::Data { peer, session, .. }
+        | PeerEvent::Finish { peer, session, .. }
+        | PeerEvent::FinishSent { peer, session }
+        | PeerEvent::Closed { peer, session, .. } => (*peer, *session),
+    };
+
+    let Some(connection) = peers.live.get_mut(&peer) else {
+        return Ok(());
+    };
+
+    if connection.session != session {
+        return Ok(());
+    }
+
+    let peer_id = &peers.ids[peer];
+
     match event {
-        PeerEvent::Ack { peer, session, key } => {
-            if peers.live.get(&peer).is_some_and(|p| p.session == session) {
-                if let Some(messages) = unacked.get_mut(&peer) {
-                    messages.acknowledge(&key);
-                }
-            }
-        }
         PeerEvent::Data {
-            peer,
-            session,
-            key,
-            data,
+            exchange_id, data, ..
         } => {
-            if !peers.live.get(&peer).is_some_and(|p| p.session == session) {
-                return;
+            if quiescing {
+                return Err(format!("Received DATA from {peer_id} during shutdown"));
             }
-            let accepted = if pending.as_ref().is_some_and(|p| p.batch.key() == &key) {
-                match pending
-                    .as_mut()
-                    .expect("checked pending")
-                    .batch
-                    .insert(peer, data)
+
+            if connection.received_finish.is_some() {
+                return Err(format!("Received DATA from {peer_id} after FINISH"));
+            }
+
+            if exchange_id != connection.next_recv_id {
+                return Err(format!(
+                    "Unexpected exchange ID from {peer_id}: \
+                     expected {}, got {exchange_id}",
+                    connection.next_recv_id
+                ));
+            }
+
+            let next_recv_id = exchange_id
+                .checked_add(1)
+                .ok_or_else(|| format!("Exchange ID exhausted for {peer_id}"))?;
+
+            let current = *next_exchange_id;
+
+            let result = match pending.as_mut() {
+                Some(active) if exchange_id == current => active.batch.insert(peer, data),
+
+                Some(active)
+                    if current.checked_add(1) == Some(exchange_id)
+                        && active.batch.has_received(peer) =>
                 {
-                    Ok(_) => true,
-                    Err(err) => {
-                        fail_exchange(
-                            pending,
-                            completed,
-                            recycled_slots,
-                            format!("Invalid exchange message from {}: {err}", peers.ids[peer]),
-                        );
-                        false
-                    }
+                    early.insert(exchange_id, peer, data)
                 }
-            } else if completed.contains(&key) {
-                true
-            } else {
-                match early.insert(key.clone(), peer, data) {
-                    Ok(_) => true,
-                    Err(err) => {
-                        disconnect_peer(node_id, peers, peer, err);
-                        false
-                    }
+
+                None if exchange_id == current => early.insert(exchange_id, peer, data),
+
+                _ => {
+                    return Err(format!(
+                        "Unexpected exchange ID from {peer_id}: \
+                         local exchange is {current}, \
+                         received {exchange_id}"
+                    ));
                 }
             };
-            if accepted {
-                if let Some(connection) = peers.live.get_mut(&peer) {
-                    if let Err(err) = connection.acknowledgments.queue(&connection.sender, key) {
-                        disconnect_peer(node_id, peers, peer, &err);
-                    }
-                }
-                // Return as soon as this DATA completes the batch, even while
-                // other ready events remain in the bounded drain below.
-                complete_exchange(pending, completed, recycled_slots);
-            }
+
+            result.map_err(|err| format!("Invalid DATA from {peer_id}: {err}"))?;
+
+            connection.next_recv_id = next_recv_id;
+
+            complete_exchange(pending, next_exchange_id, recycled_slots)?;
         }
-        PeerEvent::Closed {
-            peer,
-            session,
-            reason,
-        } => {
-            if peers.live.get(&peer).is_some_and(|p| p.session == session) {
-                disconnect_peer(node_id, peers, peer, &reason);
+
+        PeerEvent::Finish { next_id, .. } => {
+            if connection.received_finish.is_some() {
+                return Err(format!("Duplicate FINISH from {peer_id}"));
             }
-        }
-        PeerEvent::DrainFlushed { peer, session, id } => {
-            if let Some(drain) = draining.as_mut() {
-                if drain.id == id {
-                    if let Some(waiting) = drain.waiting.as_mut() {
-                        if waiting.get(&peer) == Some(&session) {
-                            waiting.remove(&peer);
-                        }
-                    }
+
+            if next_id != connection.next_recv_id {
+                return Err(format!(
+                    "Invalid FINISH from {peer_id}: \
+                     expected {}, got {next_id}",
+                    connection.next_recv_id
+                ));
+            }
+
+            let expected = match pending.as_ref() {
+                Some(active) if active.batch.has_received(peer) => next_exchange_id
+                    .checked_add(1)
+                    .ok_or_else(|| "Exchange ID exhausted".to_owned())?,
+
+                Some(_) => {
+                    return Err(format!(
+                        "Peer {peer_id} finished before providing \
+                         DATA for exchange {}",
+                        *next_exchange_id
+                    ));
                 }
+
+                None => *next_exchange_id,
+            };
+
+            if next_id != expected {
+                return Err(format!(
+                    "Final exchange count mismatch with {peer_id}: \
+                     expected {expected}, got {next_id}"
+                ));
             }
+
+            connection.received_finish = Some(next_id);
+        }
+
+        PeerEvent::FinishSent { .. } => {
+            if !quiescing || connection.finish_sent {
+                return Err(format!("Unexpected FINISH completion for {peer_id}"));
+            }
+
+            connection.finish_sent = true;
+        }
+
+        PeerEvent::Closed { reason, .. } => {
+            return Err(format!("Peer {peer_id} disconnected: {reason}"));
         }
     }
+
+    Ok(())
 }
+
+type SessionFailure = Arc<Mutex<Option<String>>>;
 
 async fn run_network(
     node_id: String,
@@ -1021,6 +909,7 @@ async fn run_network(
     peer_endpoints: Option<HashMap<String, String>>,
     interface: Option<Ipv4Addr>,
     config: NetworkConfig,
+    failure: SessionFailure,
     mut stop_rx: oneshot::Receiver<()>,
     mut command_rx: async_mpsc::UnboundedReceiver<Command>,
     ready_tx: oneshot::Sender<Result<(), String>>,
@@ -1042,8 +931,8 @@ async fn run_network(
             return;
         }
     };
-    // Use UDP scouting only for fixed-topology networks without static endpoints.
-    // Explicit peer endpoints keep the fixed topology but skip multicast discovery.
+
+    // UDP scouting is used only for automatic discovery.
     let mut discovery = if neighbors.is_some() && peer_endpoints.is_none() {
         match Discovery::new(&node_id, actual_port, &group_id, interface) {
             Ok(discovery) => Some(discovery),
@@ -1062,200 +951,369 @@ async fn run_network(
             .local_addr()
             .expect("listener address already checked")
     );
+
     let _ = ready_tx.send(Ok(()));
 
     let (established_tx, mut established_rx) = async_mpsc::unbounded_channel::<ConnectEvent>();
-    // Bounded channel: read tasks apply backpressure rather than buffering endlessly.
+
     let (event_tx, mut event_rx) = async_mpsc::channel::<PeerEvent>(EVENT_QUEUE_SIZE);
+
     let mut peers = PeerConnections::new(neighbors.as_ref());
-    let capacity_changed = Arc::new(Notify::new());
     let mut recycled_slots = Vec::<Option<Bytes>>::new();
     let mut next_session = 0u64;
     let mut connecting = HashSet::<String>::new();
-    let mut connected_before = HashSet::<PeerIndex>::new();
-    // Static endpoints use the same retry and replay mechanisms.
-    // Only the smaller node ID initiates connections.
+
+    // Retry initial connections using discovered or static addresses.
     let mut addresses: HashMap<String, Vec<String>> = peer_endpoints
         .unwrap_or_default()
         .into_iter()
         .map(|(peer_id, address)| (peer_id, vec![address]))
         .collect();
+
     let mut retry = interval(CONNECT_RETRY_INTERVAL);
     retry.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
+    let mut next_exchange_id = 0u64;
     let mut pending: Option<PendingExchange> = None;
     let mut draining: Option<DrainRequest> = None;
+
+    let mut topology_frozen = false;
     let mut quiescing = false;
     let mut drained = false;
-    let mut next_drain_id = 0u64;
+
     let mut early = EarlyMessages::new(EARLY_MAX_MESSAGES, config.max_early_bytes);
-    let mut completed = CompletedKeys::new(COMPLETED_MAX_KEYS);
-    // Retain unacknowledged DATA separately for each peer, even while disconnected.
-    let mut unacked = HashMap::<PeerIndex, UnackedMessages>::new();
+
     early.reserve_peers(peers.ids.len());
 
-    loop {
-        // Copy the deadline to avoid borrowing `draining` across select branches.
+    let terminal_error = 'network: loop {
         let drain_deadline = draining.as_ref().map(|request| request.deadline);
+
         tokio::select! {
-            _ = &mut stop_rx => break,
+            _ = &mut stop_rx => {
+                break 'network None;
+            }
 
             _ = async {
                 match drain_deadline {
                     Some(deadline) => {
-                        tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                        tokio::time::sleep_until(
+                            tokio::time::Instant::from_std(deadline)
+                        ).await;
                     }
                     None => future::pending::<()>().await,
                 }
             } => {
-                if let Some(request) = draining.take() {
-                    let _ = request.reply.send(Err("Drain timed out".into()));
-                }
-            },
+                break 'network Some("Drain timed out".to_owned());
+            }
 
-            accepted = listener.accept() => {
+            accepted = listener.accept(), if !topology_frozen => {
                 match accepted {
                     Ok((stream, _)) => {
                         let my_id = node_id.clone();
                         let events = established_tx.clone();
+
                         tokio::spawn(async move {
-                            match timeout(HANDSHAKE_TIMEOUT, handshake(stream, &my_id)).await {
+                            match timeout(
+                                HANDSHAKE_TIMEOUT,
+                                handshake(stream, &my_id),
+                            ).await {
                                 Ok(Ok((peer_id, stream))) => {
-                                    let _ = events.send(ConnectEvent::Established(Established {
-                                        peer_id, stream, outgoing: false, reply: None,
-                                    }));
+                                    let _ = events.send(
+                                        ConnectEvent::Established(
+                                            Established {
+                                                peer_id,
+                                                stream,
+                                                outgoing: false,
+                                                reply: None,
+                                            }
+                                        )
+                                    );
                                 }
-                                Ok(Err(err)) => warn!("[{my_id}] HELLO failed: {err}"),
-                                Err(_) => warn!("[{my_id}] HELLO timed out"),
+
+                                Ok(Err(err)) => {
+                                    warn!("[{my_id}] HELLO failed: {err}");
+                                }
+
+                                Err(_) => {
+                                    warn!("[{my_id}] HELLO timed out");
+                                }
                             }
                         });
                     }
+
                     Err(err) => {
-                        warn!("[{node_id}] Accept failed: {err}");
-                        break;
+                        break 'network Some(format!(
+                            "Accept failed: {err}"
+                        ));
                     }
                 }
             }
 
             command = command_rx.recv() => {
                 match command {
-                    Some(Command::Connect { peer_id, address, reply }) => {
-                        if quiescing {
-                            let _ = reply.send(Err("Network is draining".into()));
+                    Some(Command::Connect {
+                        peer_id,
+                        address,
+                        reply,
+                    }) => {
+                        if topology_frozen {
+                            let _ = reply.send(Err(
+                                "Peer set is frozen".into()
+                            ));
                             continue;
                         }
-                        if neighbors.as_ref().is_some_and(|ids| !ids.contains(&peer_id)) {
-                            let _ = reply.send(Err(format!("Peer {peer_id} is not a configured neighbor")));
-                        } else if peers.contains_id(&peer_id) || !connecting.insert(peer_id.clone()) {
-                            let _ = reply.send(Err(format!("Already connected or connecting to {peer_id}")));
+
+                        if neighbors
+                            .as_ref()
+                            .is_some_and(|ids| !ids.contains(&peer_id))
+                        {
+                            let _ = reply.send(Err(format!(
+                                "Peer {peer_id} is not a configured neighbor"
+                            )));
+                        } else if peers.contains_id(&peer_id)
+                            || !connecting.insert(peer_id.clone())
+                        {
+                            let _ = reply.send(Err(format!(
+                                "Already connected or connecting to {peer_id}"
+                            )));
                         } else {
-                            addresses.insert(peer_id.clone(), vec![address.clone()]);
-                            start_connect(&node_id, peer_id, vec![address], established_tx.clone(), Some(reply), interface.clone());
+                            addresses.insert(
+                                peer_id.clone(),
+                                vec![address.clone()],
+                            );
+
+                            start_connect(
+                                &node_id,
+                                peer_id,
+                                vec![address],
+                                established_tx.clone(),
+                                Some(reply),
+                                interface,
+                            );
                         }
                     }
+
                     Some(Command::Peers { reply }) => {
-                        let mut ids: Vec<_> = peers.live.keys().map(|&i| peers.ids[i].clone()).collect();
+                        let mut ids: Vec<_> = peers
+                            .live
+                            .keys()
+                            .map(|&index| peers.ids[index].clone())
+                            .collect();
+
                         ids.sort();
+
                         let _ = reply.send(ids);
                     }
-                    Some(Command::Exchange { key, data, reply }) => {
+
+                    Some(Command::Exchange {
+                        exchange_id,
+                        data,
+                        reply,
+                    }) => {
                         if quiescing {
-                            let _ = reply.send(Err("Network is draining".into()));
+                            let _ = reply.send(Err(
+                                "Network is shutting down".into()
+                            ));
                             continue;
-                        }
-                        if pending.is_some() {
-                            let _ = reply.send(Err("Another exchange is in progress".into()));
-                            continue;
-                        }
-                        if completed.contains(&key) {
-                            let _ = reply.send(Err("Exchange key has already been used".into()));
-                            continue;
-                        }
-                        if let Some(expected) = &neighbors {
-                            if peers.live.len() != expected.len() {
-                                let _ = reply.send(Err("Not all configured neighbors are connected".into()));
-                                continue;
-                            }
-                        }
-                        if let ExchangeData::Neighborwise(frames) = &data {
-                            if frames.len() != peers.live.len()
-                                || frames.keys().any(|id| !peers.contains_id(id))
-                            {
-                                let _ = reply.send(Err("Neighborwise states must match connected peers".into()));
-                                continue;
-                            }
                         }
 
-                        let mut batch = Batch::new(
-                            key.clone(), peers.layout.clone(), std::mem::take(&mut recycled_slots),
-                        );
-                        let mut error = early.check_batch(&batch).err().map(str::to_owned);
-                        let mut permits = Vec::with_capacity(peers.live.len());
-                        if error.is_none() {
-                            for (&index, peer) in &peers.live {
-                                let frame = data.for_peer(&peers.ids[index]).expect("checked peers");
-                                if let Err(err) = unacked.entry(index).or_default().check_capacity(
-                                    &key, frame.len(), config.max_unacked_bytes,
-                                ) {
-                                    error = Some(format!("Cannot retain message for {}: {err}", peers.ids[index]));
-                                    break;
+                        let result = (|| -> Result<Batch, String> {
+                            if pending.is_some() {
+                                return Err(
+                                    "Another exchange is in progress".into()
+                                );
+                            }
+
+                            if exchange_id != next_exchange_id {
+                                return Err(format!(
+                                    "Unexpected exchange ID: \
+                                     expected {next_exchange_id}, \
+                                     got {exchange_id}"
+                                ));
+                            }
+
+                            if exchange_id == u64::MAX {
+                                return Err("Exchange ID exhausted".into());
+                            }
+
+                            if let Some(expected) = &neighbors {
+                                if peers.live.len() != expected.len() {
+                                    return Err(
+                                        "Not all configured neighbors \
+                                         are connected".into()
+                                    );
                                 }
-                                match peer.sender.try_reserve() {
-                                    Ok(permit) => permits.push((index, permit)),
-                                    Err(err) => {
-                                        error = Some(format!("Cannot queue message to {}: {err}", peers.ids[index]));
-                                        break;
-                                    }
+                            } else if !connecting.is_empty() {
+                                return Err(
+                                    "Connections are still being established"
+                                        .into()
+                                );
+                            }
+
+                            if let Some((&index, _)) = peers
+                                .live
+                                .iter()
+                                .find(|(_, peer)| {
+                                    peer.received_finish.is_some()
+                                })
+                            {
+                                return Err(format!(
+                                    "Peer {} has finished its exchange session",
+                                    peers.ids[index]
+                                ));
+                            }
+
+                            if let ExchangeData::Neighborwise(frames) = &data {
+                                if frames.len() != peers.live.len()
+                                    || frames.keys().any(|id| {
+                                        !peers.contains_id(id)
+                                    })
+                                {
+                                    return Err(
+                                        "Neighborwise states must match \
+                                         connected peers".into()
+                                    );
                                 }
                             }
-                        }
-                        if let Some(reason) = error {
-                            // Nothing was sent and acknowledged early DATA was
-                            // NOT removed. Releasing permits restores capacity.
-                            drop(permits);
-                            recycled_slots = batch.recycle();
-                            let _ = reply.send(Err(reason));
-                        } else {
-                            // All fallible preflight checks passed before any
-                            // early DATA is consumed or any DATA is submitted.
-                            early.fill_batch(&mut batch).expect("validated early batch");
+
+                            let mut batch = Batch::new(
+                                exchange_id,
+                                peers.layout.clone(),
+                                std::mem::take(&mut recycled_slots),
+                            );
+
+                            early
+                                .check_batch(&batch)
+                                .map_err(str::to_owned)?;
+
+                            // Reserve every outbound slot before submitting DATA.
+                            let mut permits =
+                                Vec::with_capacity(peers.live.len());
+
+                            for (&index, peer) in &peers.live {
+                                let permit =
+                                    peer.sender.try_reserve().map_err(|err| {
+                                        format!(
+                                            "Cannot queue message to {}: {err}",
+                                            peers.ids[index]
+                                        )
+                                    })?;
+
+                                permits.push((index, permit));
+                            }
+
+                            early
+                                .fill_batch(&mut batch)
+                                .map_err(str::to_owned)?;
+
                             for (index, permit) in permits {
-                                let frame = data.for_peer(&peers.ids[index]).expect("checked peers");
-                                unacked.entry(index).or_default().insert(key.clone(), frame.clone());
+                                let frame = data
+                                    .for_peer(&peers.ids[index])
+                                    .expect("checked peers");
+
                                 permit.send(Outbound::Data(frame.clone()));
                             }
-                            pending = Some(PendingExchange { batch, reply });
-                            complete_exchange(&mut pending, &mut completed, &mut recycled_slots);
+
+                            Ok(batch)
+                        })();
+
+                        match result {
+                            Ok(batch) => {
+                                // The peer set cannot change after exchange starts.
+                                topology_frozen = true;
+                                discovery = None;
+
+                                pending = Some(PendingExchange {
+                                    batch,
+                                    reply,
+                                });
+
+                                if let Err(reason) = complete_exchange(
+                                    &mut pending,
+                                    &mut next_exchange_id,
+                                    &mut recycled_slots,
+                                ) {
+                                    break 'network Some(reason);
+                                }
+                            }
+
+                            Err(reason) => {
+                                let _ = reply.send(Err(reason.clone()));
+                                break 'network Some(reason);
+                            }
                         }
                     }
 
-                    Some(Command::CancelExchange { key }) => {
-                        if pending.as_ref().is_some_and(|p| p.batch.key() == &key) {
-                            fail_exchange(&mut pending, &mut completed, &mut recycled_slots,
-                                "Exchange cancelled after timeout".into());
-                        }
+                    Some(Command::CancelExchange { exchange_id }) => {
+                        // Cancellation invalidates the entire session, even if
+                        // the exchange completed just before cancellation arrived.
+                        break 'network Some(format!(
+                            "Exchange {exchange_id} cancelled \
+                             after timeout or interruption"
+                        ));
                     }
+
                     Some(Command::Drain { deadline, reply }) => {
                         if drained {
                             let _ = reply.send(Ok(()));
-                        } else if draining.is_some() {
-                            let _ = reply.send(Err("Another drain is already in progress".into()));
-                        } else if pending.is_some() {
-                            let _ = reply.send(Err("Cannot drain while an exchange is in progress".into()));
+                            continue;
+                        }
+
+                        if draining.is_some() {
+                            let _ = reply.send(Err(
+                                "Another drain is already in progress".into()
+                            ));
+                            continue;
+                        }
+
+                        if pending.is_some() {
+                            let _ = reply.send(Err(
+                                "Cannot drain while an exchange is in progress"
+                                    .into()
+                            ));
+                            continue;
+                        }
+
+                        // An incomplete initial connection does not require a FINISH handshake.
+                        let initializing = match &neighbors {
+                            Some(expected) => peers.live.len() != expected.len(),
+                            None => !connecting.is_empty(),
+                        };
+
+                        if initializing {
+                            let _ = reply.send(Ok(()));
+                            break 'network None;
+                        }
+
+                        let result = if Instant::now() >= deadline {
+                            Err("Drain timed out".into())
                         } else {
-                            // Terminal operation: subsequent exchanges are not accepted,
-                            // including if this drain later times out.
-                            quiescing = true;
-                            next_drain_id = next_drain_id.wrapping_add(1);
-                            draining = Some(DrainRequest {
-                                id: next_drain_id,
-                                deadline,
-                                reply,
-                                waiting: None,
-                            });
+                            queue_finish(&peers, next_exchange_id)
+                        };
+
+                        match result {
+                            Ok(()) => {
+                                topology_frozen = true;
+                                quiescing = true;
+                                discovery = None;
+
+                                draining = Some(DrainRequest {
+                                    deadline,
+                                    reply,
+                                    next_id: next_exchange_id,
+                                });
+                            }
+
+                            Err(reason) => {
+                                let _ = reply.send(Err(reason.clone()));
+                                break 'network Some(reason);
+                            }
                         }
                     }
-                    None => break,
+
+                    None => {
+                        break 'network None;
+                    }
                 }
             }
 
@@ -1263,63 +1321,84 @@ async fn run_network(
                 match established {
                     Some(ConnectEvent::Established(established)) => {
                         let peer_id = established.peer_id.clone();
-                        if established.outgoing { connecting.remove(&peer_id); }
-                        if let Some(index) = register_peer(
-                            &node_id, neighbors.as_ref(), &mut peers, &mut next_session,
-                            config.max_message_size, &event_tx, &capacity_changed, established,
-                        ) {
-                            early.reserve_peers(peers.ids.len());
-                            if !connected_before.insert(index) {
-                                let sender = &peers.live.get(&index).expect("new peer").sender;
-                                let result = unacked.get(&index).map(|messages| {
-                                    messages.frames.iter().try_for_each(|(_, frame)| {
-                                        sender.try_send(Outbound::Data(frame.clone())).map_err(|err| err.to_string())
-                                    })
-                                });
-                                if let Some(Err(err)) = result {
-                                    disconnect_peer(&node_id, &mut peers, index, &format!("Replay queue error: {err}"));
-                                }
-                            } else {
-                                fail_exchange(&mut pending, &mut completed, &mut recycled_slots,
-                                    "Peer set changed during exchange".into());
+
+                        if established.outgoing {
+                            connecting.remove(&peer_id);
+                        }
+
+                        if topology_frozen {
+                            if let Some(reply) = established.reply {
+                                let _ = reply.send(Err(
+                                    "Peer set is frozen".into()
+                                ));
                             }
+
+                            continue;
+                        }
+
+                        if register_peer(
+                            &node_id,
+                            neighbors.as_ref(),
+                            &mut peers,
+                            &mut next_session,
+                            config.max_message_size,
+                            &event_tx,
+                            established,
+                        ).is_some() {
+                            early.reserve_peers(peers.ids.len());
                         }
                     }
 
-                    Some(ConnectEvent::Failed { peer_id, reason, reply }) => {
+                    Some(ConnectEvent::Failed {
+                        peer_id,
+                        reason,
+                        reply,
+                    }) => {
                         connecting.remove(&peer_id);
+
                         if reply.is_some() && neighbors.is_none() {
-                            // A failed explicit connect() is still an error to Python.
-                            // Only an established manual connection becomes retryable.
                             addresses.remove(&peer_id);
                         }
+
                         if let Some(reply) = reply {
                             let _ = reply.send(Err(reason));
                         }
-                        // For auto-connect, a later retry tick will try again.
+
+                        // Initial automatic connections remain retryable.
                     }
-                    None => break,
+
+                    None => {
+                        break 'network Some(
+                            "Connection event channel stopped".into()
+                        );
+                    }
                 }
             }
 
-            // Discovery provides peer addresses without changing the topology.
             discovered_peer = async {
                 match discovery.as_mut() {
                     Some(discovery) => discovery.next().await,
                     None => future::pending().await,
                 }
-            } => {
+            }, if !topology_frozen => {
                 match discovered_peer {
                     Some(peer) => {
                         let peer_id = peer.node_id;
 
-                        if neighbors.as_ref().is_some_and(|ids| ids.contains(&peer_id)) {
-                            let candidates = peer.addresses
+                        if neighbors
+                            .as_ref()
+                            .is_some_and(|ids| ids.contains(&peer_id))
+                        {
+                            let candidates = peer
+                                .addresses
                                 .into_iter()
                                 .map(|addr| addr.to_string())
                                 .collect::<Vec<_>>();
 
-                            addresses.insert(peer_id.clone(), candidates.clone());
+                            addresses.insert(
+                                peer_id.clone(),
+                                candidates.clone(),
+                            );
 
                             if node_id.as_str() < peer_id.as_str()
                                 && !peers.contains_id(&peer_id)
@@ -1331,21 +1410,23 @@ async fn run_network(
                                     candidates,
                                     established_tx.clone(),
                                     None,
-                                    interface.clone(),
+                                    interface,
                                 );
                             }
                         }
                     }
 
                     None => {
-                        warn!("[{node_id}] UDP scouting stopped");
-                        discovery = None;
+                        break 'network Some(
+                            "UDP scouting stopped".into()
+                        );
                     }
                 }
             }
 
-            // Retry disconnected peers using their last discovered TCP addresses.
-            _ = retry.tick(), if !addresses.is_empty() => {
+            _ = retry.tick(),
+                if !topology_frozen && !addresses.is_empty() =>
+            {
                 for (peer_id, candidates) in &addresses {
                     if node_id.as_str() < peer_id.as_str()
                         && !peers.contains_id(peer_id)
@@ -1357,74 +1438,84 @@ async fn run_network(
                             candidates.clone(),
                             established_tx.clone(),
                             None,
-                            interface.clone(),
+                            interface,
                         );
                     }
                 }
             }
 
-            _ = capacity_changed.notified() => {
-                // Only writers with a blocked ACK producer trigger this branch.
-                let mut failed = Vec::new();
-                for (&index, peer) in peers.live.iter_mut() {
-                    if let Err(reason) = peer.acknowledgments.flush(&peer.sender) {
-                        failed.push((index, reason));
+            event = event_rx.recv() => {
+                let Some(event) = event else {
+                    break 'network Some(
+                        "Peer event channel stopped".into()
+                    );
+                };
+
+                if let Err(reason) = handle_peer_event(
+                    event,
+                    &mut peers,
+                    &mut early,
+                    &mut pending,
+                    &mut next_exchange_id,
+                    &mut recycled_slots,
+                    quiescing,
+                ) {
+                    break 'network Some(reason);
+                }
+
+                // Batch only events that are already available.
+                for _ in 1..EVENT_BATCH_LIMIT {
+                    let Ok(event) = event_rx.try_recv() else {
+                        break;
+                    };
+
+                    if let Err(reason) = handle_peer_event(
+                        event,
+                        &mut peers,
+                        &mut early,
+                        &mut pending,
+                        &mut next_exchange_id,
+                        &mut recycled_slots,
+                        quiescing,
+                    ) {
+                        break 'network Some(reason);
                     }
                 }
-                for (index, reason) in failed {
-                    disconnect_peer(&node_id, &mut peers, index, &reason);
-                }
-            }
-
-            event = event_rx.recv() => {
-                let Some(event) = event else { break; };
-                handle_peer_event(event, &node_id, &mut peers, &mut unacked,
-                    &mut early, &mut pending, &mut completed, &mut recycled_slots, &mut draining);
-                for _ in 1..EVENT_BATCH_LIMIT {
-                    let Ok(event) = event_rx.try_recv() else { break; };
-                    handle_peer_event(event, &node_id, &mut peers, &mut unacked,
-                        &mut early, &mut pending, &mut completed, &mut recycled_slots, &mut draining);
-                }
             }
         }
 
-        if draining
-            .as_ref()
-            .is_some_and(|request| Instant::now() >= request.deadline)
-        {
-            if let Some(request) = draining.take() {
-                let _ = request.reply.send(Err("Drain timed out".into()));
+        if let Some(request) = draining.as_ref() {
+            if Instant::now() >= request.deadline {
+                break 'network Some("Drain timed out".into());
             }
-        } else {
-            let progress = draining
-                .as_mut()
-                .map(|request| progress_drain(request, &peers, &unacked, &capacity_changed));
-            match progress {
-                Some(Ok(true)) => {
-                    drained = true;
-                    let request = draining.take().expect("completed drain");
-                    let _ = request.reply.send(Ok(()));
-                }
-                Some(Err(reason)) => {
-                    let request = draining.take().expect("failed drain");
-                    let _ = request.reply.send(Err(reason));
-                }
-                _ => {}
+
+            if drain_complete(request, &peers) {
+                drained = true;
+
+                let request = draining.take().expect("completed drain");
+
+                let _ = request.reply.send(Ok(()));
             }
         }
+    };
+
+    // Publish the failure independently of the Python exchange mutex.
+    if let Some(reason) = terminal_error.as_ref() {
+        *failure.lock().expect("failure mutex poisoned") = Some(reason.clone());
+
+        warn!("[{node_id}] Network session failed: {reason}");
+    }
+
+    let reason = terminal_error.unwrap_or_else(|| "Network stopped".into());
+
+    if let Some(active) = pending.take() {
+        let _ = active.reply.send(Err(reason.clone()));
     }
 
     if let Some(request) = draining.take() {
-        let _ = request
-            .reply
-            .send(Err("Network stopped during drain".into()));
+        let _ = request.reply.send(Err(reason.clone()));
     }
-    fail_exchange(
-        &mut pending,
-        &mut completed,
-        &mut recycled_slots,
-        "Network stopped".into(),
-    );
+
     for (_, peer) in peers.live.drain() {
         peer.reader.abort();
         peer.writer.abort();
@@ -1437,6 +1528,7 @@ async fn run_network(
 struct ExchangeSession {
     next_id: u64,
     failed: bool,
+    closing: bool,
 }
 
 #[pyclass]
@@ -1449,30 +1541,80 @@ pub struct CoreNetwork {
     interface: Option<Ipv4Addr>,
     config: NetworkConfig,
     exchange_session: Mutex<ExchangeSession>,
+    failure: SessionFailure,
     commands: Option<async_mpsc::UnboundedSender<Command>>,
     stop_tx: Option<oneshot::Sender<()>>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
 impl CoreNetwork {
-    /// Permit one synchronous exchange at a time and reject a failed session.
+    /// Retrieve a terminal error published by the network worker.
+    fn failure_reason(&self) -> Option<String> {
+        self.failure.lock().expect("failure mutex poisoned").clone()
+    }
+
+    fn worker_error(&self, fallback: &str) -> PyErr {
+        PyRuntimeError::new_err(self.failure_reason().unwrap_or_else(|| fallback.to_owned()))
+    }
+
+    fn check_failure(&self) -> PyResult<()> {
+        match self.failure_reason() {
+            Some(reason) => Err(PyRuntimeError::new_err(reason)),
+            None => Ok(()),
+        }
+    }
+
+    fn command_sender(&self) -> PyResult<&async_mpsc::UnboundedSender<Command>> {
+        self.check_failure()?;
+        self.commands
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("Node is not started"))
+    }
+
+    /// Permit one synchronous exchange at a time and reject a terminal session.
     fn lock_exchange(&self) -> PyResult<MutexGuard<'_, ExchangeSession>> {
         let session = self
             .exchange_session
             .try_lock()
-            .map_err(|_| PyRuntimeError::new_err("Another exchange is in progress"))?;
+            .map_err(|_| PyRuntimeError::new_err("Another exchange or drain is in progress"))?;
+
+        self.command_sender()?;
+
         if session.failed {
             return Err(PyRuntimeError::new_err(
                 "Exchange session has failed; close and restart the network",
             ));
         }
-        if self.commands.is_none() {
-            return Err(PyRuntimeError::new_err("Node is not started"));
+        if session.closing {
+            return Err(PyRuntimeError::new_err("Network is shutting down"));
         }
         if session.next_id == u64::MAX {
             return Err(PyRuntimeError::new_err("Exchange ID exhausted"));
         }
         Ok(session)
+    }
+
+    /// A failure after submission is terminal, even if the worker had just
+    /// completed the exchange before the caller timed out or conversion failed.
+    fn finish_exchange<T>(
+        &self,
+        session: &mut ExchangeSession,
+        exchange_id: u64,
+        result: PyResult<T>,
+    ) -> PyResult<T> {
+        match result {
+            Ok(value) => {
+                session.next_id += 1;
+                Ok(value)
+            }
+            Err(err) => {
+                session.failed = true;
+                if let Some(commands) = &self.commands {
+                    let _ = commands.send(Command::CancelExchange { exchange_id });
+                }
+                Err(err)
+            }
+        }
     }
 
     fn exchange_duration(timeout: Option<f64>) -> PyResult<Option<Duration>> {
@@ -1499,25 +1641,23 @@ impl CoreNetwork {
     fn exchange_encoded(
         &self,
         py: Python<'_>,
-        key: Bytes,
+        exchange_id: u64,
         data: ExchangeData,
         deadline: Option<Instant>,
     ) -> PyResult<HashMap<String, Py<PyMemoryView>>> {
-        let commands = self
-            .commands
-            .as_ref()
-            .ok_or_else(|| PyRuntimeError::new_err("Node is not started"))?;
+        let commands = self.command_sender()?;
         let (reply, mut result_rx) = mpsc::channel();
         commands
             .send(Command::Exchange {
-                key: key.clone(),
+                exchange_id,
                 data,
                 reply,
             })
-            .map_err(|_| PyRuntimeError::new_err("Network worker has stopped"))?;
+            .map_err(|_| self.worker_error("Network worker has stopped"))?;
 
+        // finish_exchange() invalidates the session on any returned error.
         // Periodically check Python signals so Ctrl+C can interrupt exchange().
-        let result = loop {
+        let messages = loop {
             let wait = match deadline {
                 Some(deadline) => deadline
                     .saturating_duration_since(Instant::now())
@@ -1526,47 +1666,28 @@ impl CoreNetwork {
             };
 
             let rx = &mut result_rx;
-
             match py.detach(move || rx.recv_timeout(wait)) {
-                Ok(value) => break Ok(value),
-
+                Ok(Ok(messages)) => break messages,
+                Ok(Err(reason)) => return Err(PyRuntimeError::new_err(reason)),
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    break Err(mpsc::RecvTimeoutError::Disconnected);
+                    return Err(self.worker_error("Network worker stopped during exchange"));
                 }
-
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    // Process Ctrl+C and other Python signals.
-                    if let Err(err) = py.check_signals() {
-                        let _ = commands.send(Command::CancelExchange { key: key.clone() });
-                        return Err(err);
-                    }
-
+                    py.check_signals()?;
                     if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                        break Err(mpsc::RecvTimeoutError::Timeout);
+                        return Err(PyTimeoutError::new_err("Exchange timed out"));
                     }
                 }
             }
         };
-        match result {
-            Ok(Ok(messages)) => {
-                let mut received = HashMap::with_capacity(messages.len());
-                for (peer_id, payload) in messages {
-                    let owner = Py::new(py, ReceivedBuffer { data: payload })?;
-                    let view = PyMemoryView::from(owner.bind(py).as_any())?;
-                    received.insert(peer_id, view.unbind());
-                }
-                Ok(received)
-            }
-            Ok(Err(err)) => Err(PyRuntimeError::new_err(err)),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                // Cancel the pending local batch; late messages will be treated as obsolete.
-                let _ = commands.send(Command::CancelExchange { key: key.clone() });
-                Err(PyTimeoutError::new_err("Exchange timed out"))
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(PyRuntimeError::new_err(
-                "Network worker stopped during exchange",
-            )),
+
+        let mut received = HashMap::with_capacity(messages.len());
+        for (peer_id, payload) in messages {
+            let owner = Py::new(py, ReceivedBuffer { data: payload })?;
+            let view = PyMemoryView::from(owner.bind(py).as_any())?;
+            received.insert(peer_id, view.unbind());
         }
+        Ok(received)
     }
 }
 
@@ -1582,7 +1703,6 @@ impl CoreNetwork {
         peer_endpoints=None,
         interface=None,
         max_message_size=DEFAULT_MAX_MESSAGE_SIZE,
-        max_unacked_bytes=DEFAULT_MAX_UNACKED_BYTES,
         max_early_bytes=DEFAULT_MAX_EARLY_BYTES,
     ))]
     pub fn new(
@@ -1593,7 +1713,6 @@ impl CoreNetwork {
         peer_endpoints: Option<HashMap<String, String>>,
         interface: Option<String>,
         max_message_size: usize,
-        max_unacked_bytes: usize,
         max_early_bytes: usize,
     ) -> PyResult<Self> {
         if node_id.is_empty() || node_id.contains(char::is_whitespace) {
@@ -1661,7 +1780,6 @@ impl CoreNetwork {
 
         let config = NetworkConfig {
             max_message_size,
-            max_unacked_bytes,
             max_early_bytes,
         };
         config.validate()?;
@@ -1675,6 +1793,7 @@ impl CoreNetwork {
             interface,
             config,
             exchange_session: Mutex::new(ExchangeSession::default()),
+            failure: Arc::new(Mutex::new(None)),
             commands: None,
             stop_tx: None,
             worker: None,
@@ -1687,6 +1806,7 @@ impl CoreNetwork {
         }
         // A new start is a new training session; all nodes must start together.
         self.exchange_session = Mutex::new(ExchangeSession::default());
+        self.failure = Arc::new(Mutex::new(None));
         let (stop_tx, stop_rx) = oneshot::channel();
         let (ready_tx, ready_rx) = oneshot::channel();
         let (command_tx, command_rx) = async_mpsc::unbounded_channel();
@@ -1696,8 +1816,9 @@ impl CoreNetwork {
         let neighbors = self.neighbors.clone();
         let group_id = self.group_id.clone();
         let peer_endpoints = self.peer_endpoints.clone();
-        let interface = self.interface.clone();
+        let interface = self.interface;
         let config = self.config;
+        let failure = Arc::clone(&self.failure);
         let worker = thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1711,6 +1832,7 @@ impl CoreNetwork {
                     peer_endpoints,
                     interface,
                     config,
+                    failure,
                     stop_rx,
                     command_rx,
                     ready_tx,
@@ -1744,10 +1866,7 @@ impl CoreNetwork {
                 "Only the lexicographically smaller node ID may initiate the connection",
             ));
         }
-        let commands = self
-            .commands
-            .as_ref()
-            .ok_or_else(|| PyRuntimeError::new_err("Node is not started"))?;
+        let commands = self.command_sender()?;
         let (reply, result_rx) = mpsc::channel();
         commands
             .send(Command::Connect {
@@ -1755,24 +1874,21 @@ impl CoreNetwork {
                 address,
                 reply,
             })
-            .map_err(|_| PyRuntimeError::new_err("Network worker has stopped"))?;
+            .map_err(|_| self.worker_error("Network worker has stopped"))?;
         let result = py
             .detach(move || result_rx.recv_timeout(Duration::from_secs(8)))
-            .map_err(|err| PyRuntimeError::new_err(format!("Connect response failed: {err}")))?;
+            .map_err(|err| self.worker_error(&format!("Connect response failed: {err}")))?;
         result.map_err(PyRuntimeError::new_err)
     }
 
     pub fn peers(&self, py: Python<'_>) -> PyResult<Vec<String>> {
-        let commands = self
-            .commands
-            .as_ref()
-            .ok_or_else(|| PyRuntimeError::new_err("Node is not started"))?;
+        let commands = self.command_sender()?;
         let (reply, result_rx) = mpsc::channel();
         commands
             .send(Command::Peers { reply })
-            .map_err(|_| PyRuntimeError::new_err("Network worker has stopped"))?;
+            .map_err(|_| self.worker_error("Network worker has stopped"))?;
         py.detach(move || result_rx.recv_timeout(COMMAND_TIMEOUT))
-            .map_err(|err| PyRuntimeError::new_err(format!("Peers query failed: {err}")))
+            .map_err(|err| self.worker_error(&format!("Peers query failed: {err}")))
     }
 
     /// Wait for all configured neighbors to finish HELLO; this does not change the topology.
@@ -1834,8 +1950,7 @@ impl CoreNetwork {
             PyValueError::new_err("payload must be a contiguous 1-D uint8 NumPy array")
         })?;
         let size = message::HEADER_SIZE
-            .checked_add(EXCHANGE_KEY_SIZE)
-            .and_then(|size| size.checked_add(4))
+            .checked_add(4)
             .and_then(|size| size.checked_add(meta.len()))
             .and_then(|size| size.checked_add(payload_bytes.len()))
             .ok_or_else(|| PyValueError::new_err("Message too large"))?;
@@ -1843,32 +1958,26 @@ impl CoreNetwork {
             return Err(PyValueError::new_err("Message too large"));
         }
         let mut session = self.lock_exchange()?;
-        let key = Bytes::copy_from_slice(&session.next_id.to_be_bytes());
+        let exchange_id = session.next_id;
         let frame = if copy {
             // Keep the existing broadcast path: one shared Rust-owned snapshot.
             DataFrame::Owned(
-                message::encode_state(&key, meta, payload_bytes)
+                message::encode_state(exchange_id, meta, payload_bytes)
                     .map_err(|err| PyValueError::new_err(err.to_string()))?,
             )
         } else {
             // Borrow the *prepared* NumPy view, shared by all peer writers.
-            let head = message::encode_state(&key, meta, &[])
+            let head = message::encode_state(exchange_id, meta, &[])
                 .map_err(|err| PyValueError::new_err(err.to_string()))?;
             // SAFETY: copy=false callers must not change the exported storage
-            // through any alias while background writers/replay may access it.
+            // through any alias while background writers may access it.
             let borrowed = unsafe { BorrowedFrame::new(head, payload.as_any(), payload_bytes)? };
             DataFrame::Borrowed(Arc::new(borrowed))
         };
         let deadline = Self::exchange_deadline(duration)?;
-        let result = self.exchange_encoded(py, key, ExchangeData::Broadcast(frame), deadline);
-        if result.is_ok() {
-            session.next_id += 1;
-        } else {
-            // After submission, the outcome may already be visible to peers.
-            // Do not allow this process to enter another logical exchange.
-            session.failed = true;
-        }
-        result
+        let result =
+            self.exchange_encoded(py, exchange_id, ExchangeData::Broadcast(frame), deadline);
+        self.finish_exchange(&mut session, exchange_id, result)
     }
 
     /// Send a different NumPy state to each peer under one internal exchange ID.
@@ -1920,8 +2029,7 @@ impl CoreNetwork {
             })?;
 
             let size = message::HEADER_SIZE
-                .checked_add(EXCHANGE_KEY_SIZE)
-                .and_then(|size| size.checked_add(4))
+                .checked_add(4)
                 .and_then(|size| size.checked_add(meta.as_bytes().len()))
                 .and_then(|size| size.checked_add(payload_bytes.len()))
                 .ok_or_else(|| PyValueError::new_err("Message too large"))?;
@@ -1933,7 +2041,7 @@ impl CoreNetwork {
         }
 
         let mut session = self.lock_exchange()?;
-        let key = Bytes::copy_from_slice(&session.next_id.to_be_bytes());
+        let exchange_id = session.next_id;
         let mut frames = HashMap::with_capacity(prepared.len());
         for (peer_id, meta_obj, payload_obj, payload) in prepared {
             let meta = meta_obj.cast::<PyBytes>()?;
@@ -1943,13 +2051,13 @@ impl CoreNetwork {
             let frame = if copy {
                 // Default: preserve the original independent DATA snapshot.
                 DataFrame::Owned(
-                    message::encode_state(&key, meta.as_bytes(), payload_bytes)
+                    message::encode_state(exchange_id, meta.as_bytes(), payload_bytes)
                         .map_err(|err| PyValueError::new_err(err.to_string()))?,
                 )
             } else {
-                // encode_state(key, meta, &[]) creates the unchanged DATA head.
+                // encode_state(exchange_id, meta, &[]) creates the unchanged DATA head.
                 // The TCP length prefix accounts for head + borrowed payload.
-                let head = message::encode_state(&key, meta.as_bytes(), &[])
+                let head = message::encode_state(exchange_id, meta.as_bytes(), &[])
                     .map_err(|err| PyValueError::new_err(err.to_string()))?;
                 // SAFETY: The exporter is this exact contiguous NumPy uint8 view.
                 // copy=False callers promise no writes or storage invalidation
@@ -1961,17 +2069,18 @@ impl CoreNetwork {
         }
 
         let deadline = Self::exchange_deadline(duration)?;
-        let result = self.exchange_encoded(py, key, ExchangeData::Neighborwise(frames), deadline);
-        if result.is_ok() {
-            session.next_id += 1;
-        } else {
-            session.failed = true;
-        }
-        result
+        let result = self.exchange_encoded(
+            py,
+            exchange_id,
+            ExchangeData::Neighborwise(frames),
+            deadline,
+        );
+        self.finish_exchange(&mut session, exchange_id, result)
     }
 
-    /// Wait for outbound DATA acknowledgments and locally queued ACK writes.
-    /// This is a terminal operation; call close() afterwards even on timeout.
+    /// Gracefully finish an active session by exchanging FINISH messages.
+    /// Inactive, failed, or incompletely initialized sessions skip the handshake.
+    /// Call close() afterwards, even on error.
     #[pyo3(signature = (timeout=5.0))]
     pub fn drain(&self, py: Python<'_>, timeout: f64) -> PyResult<()> {
         if !timeout.is_finite() || timeout < 0.0 {
@@ -1982,14 +2091,28 @@ impl CoreNetwork {
         let deadline = Instant::now()
             .checked_add(duration)
             .ok_or_else(|| PyValueError::new_err("timeout is too large"))?;
-        let commands = self
-            .commands
-            .as_ref()
-            .ok_or_else(|| PyRuntimeError::new_err("Node is not started"))?;
+        // Do not allow an exchange to start concurrently with graceful shutdown.
+        // Unlike lock_exchange(), this permits finishing at next_id == u64::MAX.
+        let mut session = self
+            .exchange_session
+            .try_lock()
+            .map_err(|_| PyRuntimeError::new_err("Another exchange or drain is in progress"))?;
+
+        // No graceful shutdown is needed for an inactive or failed session.
+        let Some(commands) = &self.commands else {
+            return Ok(());
+        };
+
+        if session.failed || self.failure_reason().is_some() {
+            return Ok(());
+        }
+
+        session.closing = true;
+
         let (reply, mut result_rx) = mpsc::channel();
         commands
             .send(Command::Drain { deadline, reply })
-            .map_err(|_| PyRuntimeError::new_err("Network worker has stopped"))?;
+            .map_err(|_| self.worker_error("Network worker has stopped"))?;
 
         loop {
             py.check_signals()?;
@@ -2003,14 +2126,13 @@ impl CoreNetwork {
                 Ok(Err(reason)) => return Err(PyRuntimeError::new_err(reason)),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(PyRuntimeError::new_err(
-                        "Network worker stopped during drain",
-                    ));
+                    return Err(self.worker_error("Network worker stopped during drain"));
                 }
             }
         }
     }
 
+    /// Unconditional resource cleanup. Does not initiate a FINISH handshake.
     pub fn close(&mut self, py: Python<'_>) -> PyResult<()> {
         self.commands.take();
         if let Some(tx) = self.stop_tx.take() {
@@ -2025,12 +2147,20 @@ impl CoreNetwork {
 }
 
 #[cfg(test)]
-mod ack_tests {
+mod tests {
     use super::*;
 
-    #[test]
-    fn exchange_id_is_committed_only_after_success() {
-        let mut network = CoreNetwork::new(
+    const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+    fn config() -> NetworkConfig {
+        NetworkConfig {
+            max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
+            max_early_bytes: DEFAULT_MAX_EARLY_BYTES,
+        }
+    }
+
+    fn core() -> CoreNetwork {
+        CoreNetwork::new(
             "A".into(),
             0,
             None,
@@ -2038,113 +2168,66 @@ mod ack_tests {
             None,
             None,
             DEFAULT_MAX_MESSAGE_SIZE,
-            DEFAULT_MAX_UNACKED_BYTES,
             DEFAULT_MAX_EARLY_BYTES,
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn exchange_id_is_committed_only_after_success() {
+        let mut network = core();
         assert!(network.lock_exchange().is_err());
 
-        let (tx, _rx) = async_mpsc::unbounded_channel();
+        let (tx, mut rx) = async_mpsc::unbounded_channel();
         network.commands = Some(tx);
         {
             let session = network.lock_exchange().unwrap();
             assert_eq!(session.next_id, 0);
-            // Local preparation failed; releasing this guard does not use an ID.
+            // Local preparation failure does not consume an exchange ID.
         }
         {
             let mut session = network.lock_exchange().unwrap();
             assert_eq!(session.next_id, 0);
-            session.next_id += 1; // Simulate a completed exchange.
+            network.finish_exchange(&mut session, 0, Ok(())).unwrap();
+            assert_eq!(session.next_id, 1);
         }
         {
             let mut session = network.lock_exchange().unwrap();
+            let result: PyResult<()> = Err(PyRuntimeError::new_err("test failure"));
+            assert!(network.finish_exchange(&mut session, 1, result).is_err());
             assert_eq!(session.next_id, 1);
-            session.failed = true; // Simulate a failed submitted exchange.
+            assert!(session.failed);
         }
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::CancelExchange { exchange_id: 1 })
+        ));
         assert!(network.lock_exchange().is_err());
     }
 
     #[test]
-    fn unacked_is_bounded_and_ack_releases_space() {
-        let mut cache = UnackedMessages::default();
-        let frame = Bytes::from_static(b"data");
+    fn worker_failure_and_closing_reject_new_exchanges() {
+        let mut network = core();
+        let (tx, _rx) = async_mpsc::unbounded_channel();
+        network.commands = Some(tx);
 
-        for exchange_id in 1..=MAX_UNACKED_MESSAGES as u64 {
-            let key = Bytes::copy_from_slice(&exchange_id.to_be_bytes());
-            cache
-                .check_capacity(&key, frame.len(), DEFAULT_MAX_UNACKED_BYTES)
-                .unwrap();
-            cache.insert(key, frame.clone());
-        }
-        assert!(
-            cache
-                .check_capacity(
-                    &Bytes::from_static(b"100"),
-                    frame.len(),
-                    DEFAULT_MAX_UNACKED_BYTES
-                )
-                .is_err()
+        network.exchange_session.lock().unwrap().closing = true;
+        assert!(network.lock_exchange().is_err());
+        network.exchange_session.lock().unwrap().closing = false;
+        assert!(network.lock_exchange().is_ok());
+
+        *network.failure.lock().unwrap() = Some("Peer B disconnected".into());
+        assert!(network.lock_exchange().is_err());
+        assert!(network.command_sender().is_err());
+        assert_eq!(
+            network.failure_reason().as_deref(),
+            Some("Peer B disconnected")
         );
-        assert_eq!(cache.bytes, 4 * MAX_UNACKED_MESSAGES);
-
-        cache.acknowledge(&Bytes::copy_from_slice(&1u64.to_be_bytes()));
-        cache.acknowledge(&Bytes::copy_from_slice(&1u64.to_be_bytes())); // duplicate ACK is harmless
-        assert_eq!(cache.bytes, 4 * (MAX_UNACKED_MESSAGES - 1));
-        cache
-            .check_capacity(
-                &Bytes::from_static(b"100"),
-                frame.len(),
-                DEFAULT_MAX_UNACKED_BYTES,
-            )
-            .unwrap();
-        cache.insert(Bytes::from_static(b"100"), frame);
-    }
-
-    #[test]
-    fn unacked_replays_in_send_order() {
-        let mut cache = UnackedMessages::default();
-        cache.insert(Bytes::from_static(b"z"), Bytes::from_static(b"first"));
-        cache.insert(Bytes::from_static(b"a"), Bytes::from_static(b"second"));
-        assert_eq!(cache.frames[0].0.as_ref(), b"z");
-        assert_eq!(cache.frames[1].0.as_ref(), b"a");
-    }
-
-    #[test]
-    fn unacked_checks_total_bytes() {
-        let mut cache = UnackedMessages::default();
-        // Simulate a nearly-full cache without allocating a huge test buffer.
-        cache.bytes = DEFAULT_MAX_UNACKED_BYTES - 1;
-        assert!(
-            cache
-                .check_capacity(&Bytes::from_static(b"11"), 2, DEFAULT_MAX_UNACKED_BYTES)
-                .is_err()
-        );
-        cache
-            .check_capacity(&Bytes::from_static(b"11"), 1, DEFAULT_MAX_UNACKED_BYTES)
-            .unwrap();
-    }
-
-    #[test]
-    fn unacked_uses_instance_budget() {
-        let mut cache = UnackedMessages::default();
-        cache.insert(Bytes::from_static(b"old"), Bytes::from_static(b"abcd"));
-        assert!(
-            cache
-                .check_capacity(&Bytes::from_static(b"new"), 3, 6)
-                .is_err()
-        );
-        cache
-            .check_capacity(&Bytes::from_static(b"new"), 3, 7)
-            .unwrap();
     }
 
     #[test]
     fn configurable_limits_are_validated() {
-        let good = NetworkConfig {
-            max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
-            max_unacked_bytes: DEFAULT_MAX_UNACKED_BYTES,
-            max_early_bytes: DEFAULT_MAX_EARLY_BYTES,
-        };
+        let good = config();
         assert!(good.validate().is_ok());
         assert!(
             NetworkConfig {
@@ -2156,15 +2239,7 @@ mod ack_tests {
         );
         assert!(
             NetworkConfig {
-                max_unacked_bytes: 1,
-                ..good
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            NetworkConfig {
-                max_message_size: 7,
+                max_message_size: 12,
                 ..good
             }
             .validate()
@@ -2180,11 +2255,6 @@ mod ack_tests {
             .is_err()
         );
     }
-}
-
-#[cfg(test)]
-mod neighborwise_tests {
-    use super::*;
 
     #[test]
     fn exchange_data_selects_per_peer_frames() {
@@ -2196,9 +2266,10 @@ mod neighborwise_tests {
             matches!(broadcast.for_peer("B"), Some(DataFrame::Owned(f)) if f.as_ref() == b"same")
         );
 
-        let mut frames = HashMap::new();
-        frames.insert("A".into(), DataFrame::Owned(Bytes::from_static(b"to A")));
-        frames.insert("B".into(), DataFrame::Owned(Bytes::from_static(b"to B")));
+        let frames = HashMap::from([
+            ("A".into(), DataFrame::Owned(Bytes::from_static(b"to A"))),
+            ("B".into(), DataFrame::Owned(Bytes::from_static(b"to B"))),
+        ]);
         let neighborwise = ExchangeData::Neighborwise(frames);
         assert!(
             matches!(neighborwise.for_peer("A"), Some(DataFrame::Owned(f)) if f.as_ref() == b"to A")
@@ -2207,62 +2278,6 @@ mod neighborwise_tests {
             matches!(neighborwise.for_peer("B"), Some(DataFrame::Owned(f)) if f.as_ref() == b"to B")
         );
         assert!(neighborwise.for_peer("C").is_none());
-    }
-}
-
-#[cfg(test)]
-mod optimization_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn full_ack_queue_defers_without_disconnect_and_preserves_order() {
-        let (tx, mut rx) = async_mpsc::channel(1);
-        assert!(
-            tx.try_send(Outbound::Data(Bytes::from_static(b"first").into()))
-                .is_ok()
-        );
-        let mut backlog = AckBacklog::default();
-        backlog.queue(&tx, Bytes::from_static(b"a")).unwrap();
-        backlog.queue(&tx, Bytes::from_static(b"b")).unwrap();
-        backlog.queue(&tx, Bytes::from_static(b"a")).unwrap();
-        assert_eq!(backlog.deferred.len(), 2); // duplicate ACK is coalesced
-        assert!(backlog.capacity_waiting.load(Ordering::Acquire));
-        assert!(matches!(rx.recv().await, Some(Outbound::Data(_))));
-        backlog.flush(&tx).unwrap();
-        match rx.recv().await {
-            Some(Outbound::Ack(k)) => assert_eq!(k.as_ref(), b"a"),
-            _ => panic!("expected first ACK"),
-        }
-        backlog.flush(&tx).unwrap();
-        match rx.recv().await {
-            Some(Outbound::Ack(k)) => assert_eq!(k.as_ref(), b"b"),
-            _ => panic!("expected second ACK"),
-        }
-        assert!(backlog.deferred.is_empty());
-    }
-
-    #[test]
-    fn closed_writer_is_not_misreported_as_temporary_backpressure() {
-        let (tx, rx) = async_mpsc::channel(1);
-        drop(rx);
-        assert!(
-            AckBacklog::default()
-                .queue(&tx, Bytes::from_static(b"k"))
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn deferred_ack_memory_is_bounded() {
-        let (tx, _rx) = async_mpsc::channel(1);
-        assert!(tx.try_send(Outbound::Data(Bytes::new().into())).is_ok());
-        let mut b = AckBacklog::default();
-        for i in 0..MAX_DEFERRED_ACKS {
-            b.queue(&tx, Bytes::copy_from_slice(&(i as u64).to_be_bytes()))
-                .unwrap();
-        }
-        assert!(b.queue(&tx, Bytes::from_static(b"overflow")).is_err());
-        assert_eq!(b.deferred.len(), MAX_DEFERRED_ACKS);
     }
 
     #[test]
@@ -2283,22 +2298,22 @@ mod optimization_tests {
         let mut peers = PeerConnections::new(None);
         let first = peers.intern("A");
         let second = peers.intern("B");
-        peers.refresh_manual_layout(); // currently no live connections
+        peers.refresh_manual_layout();
         assert!(peers.layout.is_empty());
         assert_eq!(peers.intern("A"), first);
         assert_ne!(first, second);
     }
 
     async fn reply_value<T>(rx: mpsc::Receiver<T>) -> T {
-        timeout(Duration::from_secs(10), async move {
+        timeout(TEST_TIMEOUT, async move {
             loop {
                 match rx.try_recv() {
                     Ok(value) => return value,
                     Err(mpsc::TryRecvError::Empty) => {
-                        tokio::time::sleep(Duration::from_millis(1)).await
+                        tokio::time::sleep(Duration::from_millis(1)).await;
                     }
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        panic!("test reply sender disconnected")
+                        panic!("test reply sender disconnected");
                     }
                 }
             }
@@ -2307,117 +2322,417 @@ mod optimization_tests {
         .expect("test response timed out")
     }
 
-    fn unused_loopback_port() -> u16 {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
+    struct RunningNode {
+        commands: async_mpsc::UnboundedSender<Command>,
+        stop: oneshot::Sender<()>,
+        worker: JoinHandle<()>,
+        failure: SessionFailure,
     }
 
-    /// Exercises the unchanged protocol on real loopback sockets, with the new
-    /// indexed batches and a persistent buffered reader. Not a performance test.
-    #[tokio::test]
-    async fn loopback_broadcast_neighborwise_and_retained_payloads() {
-        let port_a = unused_loopback_port();
-        let mut port_b = unused_loopback_port();
-        while port_b == port_a {
-            port_b = unused_loopback_port();
-        }
-        let config = NetworkConfig {
-            max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
-            max_unacked_bytes: DEFAULT_MAX_UNACKED_BYTES,
-            max_early_bytes: DEFAULT_MAX_EARLY_BYTES,
-        };
-        let (cmd_a, recv_a) = async_mpsc::unbounded_channel();
-        let (cmd_b, recv_b) = async_mpsc::unbounded_channel();
-        let (stop_a, stopped_a) = oneshot::channel();
-        let (stop_b, stopped_b) = oneshot::channel();
-        let (ready_a, started_a) = oneshot::channel();
-        let (ready_b, started_b) = oneshot::channel();
-        let a = tokio::spawn(run_network(
-            "A".into(),
-            port_a,
-            Some(HashSet::from(["B".into()])),
-            "test".into(),
-            Some(HashMap::from([("B".into(), format!("127.0.0.1:{port_b}"))])),
-            None,
-            config,
-            stopped_a,
-            recv_a,
-            ready_a,
-        ));
-        let b = tokio::spawn(run_network(
-            "B".into(),
-            port_b,
-            Some(HashSet::from(["A".into()])),
-            "test".into(),
-            Some(HashMap::from([("A".into(), format!("127.0.0.1:{port_a}"))])),
-            None,
-            config,
-            stopped_b,
-            recv_b,
-            ready_b,
-        ));
-        timeout(Duration::from_secs(10), started_a)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-
-        timeout(Duration::from_secs(10), started_b)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        timeout(Duration::from_secs(10), async {
-            loop {
-                let (reply, rx) = mpsc::channel();
-                assert!(cmd_a.send(Command::Peers { reply }).is_ok());
-                let a_ready = reply_value(rx).await == vec!["B".to_owned()];
-                let (reply, rx) = mpsc::channel();
-                assert!(cmd_b.send(Command::Peers { reply }).is_ok());
-                let b_ready = reply_value(rx).await == vec!["A".to_owned()];
-                if a_ready && b_ready {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+    impl RunningNode {
+        async fn start(node_id: &str, port: u16, endpoints: HashMap<String, String>) -> Self {
+            let (commands, command_rx) = async_mpsc::unbounded_channel();
+            let (stop, stop_rx) = oneshot::channel();
+            let (ready, ready_rx) = oneshot::channel();
+            let failure = Arc::new(Mutex::new(None));
+            let expected = endpoints.keys().cloned().collect();
+            let worker = tokio::spawn(run_network(
+                node_id.into(),
+                port,
+                Some(expected),
+                "test".into(),
+                Some(endpoints),
+                None,
+                config(),
+                failure.clone(),
+                stop_rx,
+                command_rx,
+                ready,
+            ));
+            timeout(TEST_TIMEOUT, ready_rx)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            Self {
+                commands,
+                stop,
+                worker,
+                failure,
             }
-        })
-        .await
-        .expect("connection timed out");
+        }
 
-        let mut retained = Vec::new();
-        for (iteration, size) in [0, 5, 256, 8191, 8192, 128 * 1024, 5]
-            .into_iter()
-            .enumerate()
-        {
-            let key = Bytes::copy_from_slice(&(iteration as u64).to_be_bytes());
-            let left = vec![0x31; size];
-            let right = vec![0x52; size];
-            let frame_a = message::encode_state(&key, b"", &left).unwrap();
-            let frame_b = message::encode_state(&key, b"", &right).unwrap();
-            let (reply_a, result_a) = mpsc::channel();
-            let (reply_b, result_b) = mpsc::channel();
+        async fn wait_connected(&self, expected: &[&str]) {
+            let mut expected: Vec<String> = expected.iter().map(|id| (*id).into()).collect();
+            expected.sort();
+            timeout(TEST_TIMEOUT, async {
+                loop {
+                    let (reply, rx) = mpsc::channel();
+                    assert!(self.commands.send(Command::Peers { reply }).is_ok());
+                    if reply_value(rx).await == expected {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("test peers did not connect");
+        }
+
+        fn exchange(&self, exchange_id: u64, data: ExchangeData) -> mpsc::Receiver<ExchangeResult> {
+            let (reply, rx) = mpsc::channel();
             assert!(
-                cmd_a
+                self.commands
                     .send(Command::Exchange {
-                        key: key.clone(),
-                        data: ExchangeData::Broadcast(frame_a.into()),
-                        reply: reply_a,
+                        exchange_id,
+                        data,
+                        reply
                     })
                     .is_ok()
             );
-            // Let A's data reach B before B submits the matching command.
-            tokio::time::sleep(Duration::from_millis(2)).await;
+            rx
+        }
+
+        fn broadcast(&self, exchange_id: u64, payload: &[u8]) -> mpsc::Receiver<ExchangeResult> {
+            let frame = message::encode_state(exchange_id, b"", payload).unwrap();
+            self.exchange(exchange_id, ExchangeData::Broadcast(frame.into()))
+        }
+
+        fn drain(&self) -> mpsc::Receiver<Result<(), String>> {
+            let (reply, rx) = mpsc::channel();
             assert!(
-                cmd_b
-                    .send(Command::Exchange {
-                        key,
-                        data: ExchangeData::Neighborwise(HashMap::from([(
-                            "A".into(),
-                            frame_b.into()
-                        )])),
-                        reply: reply_b,
+                self.commands
+                    .send(Command::Drain {
+                        deadline: Instant::now() + TEST_TIMEOUT,
+                        reply,
                     })
                     .is_ok()
+            );
+            rx
+        }
+
+        async fn wait_failure(&mut self) -> String {
+            timeout(TEST_TIMEOUT, &mut self.worker)
+                .await
+                .expect("worker did not terminate after failure")
+                .unwrap();
+            assert!(self.commands.is_closed());
+            self.failure
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("missing failure reason")
+        }
+
+        async fn stop(self) {
+            let _ = self.stop.send(());
+            timeout(TEST_TIMEOUT, self.worker).await.unwrap().unwrap();
+            assert!(self.failure.lock().unwrap().is_none());
+        }
+    }
+
+    // Bind real loopback listeners before the worker starts, so the raw peers
+    // can control exactly when DATA, FINISH, or connection loss occurs.
+    async fn raw_peers(ids: &[&str]) -> (RunningNode, Vec<TcpStream>) {
+        let mut listeners = Vec::new();
+        let mut endpoints = HashMap::new();
+        for &id in ids {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            endpoints.insert(id.to_owned(), listener.local_addr().unwrap().to_string());
+            listeners.push((id, listener));
+        }
+        let node = RunningNode::start("A", 0, endpoints).await;
+        let mut streams = Vec::new();
+        for (id, listener) in listeners {
+            let (stream, _) = timeout(TEST_TIMEOUT, listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let (remote_id, stream) = timeout(TEST_TIMEOUT, handshake(stream, id))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(remote_id, "A");
+            streams.push(stream);
+        }
+        node.wait_connected(ids).await;
+        (node, streams)
+    }
+
+    async fn recv_remote(stream: &mut TcpStream) -> message::Message {
+        let frame = timeout(TEST_TIMEOUT, recv_message(stream, DEFAULT_MAX_MESSAGE_SIZE))
+            .await
+            .unwrap()
+            .unwrap();
+        message::decode(frame).unwrap()
+    }
+
+    async fn send_remote(stream: &mut TcpStream, frame: Bytes) {
+        timeout(
+            TEST_TIMEOUT,
+            send_message(stream, &frame, DEFAULT_MAX_MESSAGE_SIZE),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn disconnect_during_exchange_fails_session() {
+        let (mut node, mut streams) = raw_peers(&["B"]).await;
+        let mut b = streams.pop().unwrap();
+        let rx = node.broadcast(0, b"local");
+        assert!(matches!(
+            recv_remote(&mut b).await,
+            message::Message::Data { exchange_id: 0, .. }
+        ));
+        drop(b);
+        let reason = reply_value(rx).await.unwrap_err();
+        assert!(reason.contains("Peer B disconnected"), "{reason}");
+        assert_eq!(node.wait_failure().await, reason);
+    }
+
+    #[tokio::test]
+    async fn disconnect_between_exchanges_fails_session() {
+        let (mut node, mut streams) = raw_peers(&["B"]).await;
+        let mut b = streams.pop().unwrap();
+        let rx = node.broadcast(0, b"local");
+        assert!(matches!(
+            recv_remote(&mut b).await,
+            message::Message::Data { exchange_id: 0, .. }
+        ));
+        send_remote(&mut b, message::encode_state(0, b"", b"remote").unwrap()).await;
+        assert_eq!(&reply_value(rx).await.unwrap()["B"][4..], b"remote");
+        drop(b);
+        let reason = node.wait_failure().await;
+        assert!(reason.contains("Peer B disconnected"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn cancel_during_exchange_fails_session() {
+        let (mut node, mut streams) = raw_peers(&["B"]).await;
+        let mut b = streams.pop().unwrap();
+        let rx = node.broadcast(0, b"local");
+        assert!(matches!(
+            recv_remote(&mut b).await,
+            message::Message::Data { exchange_id: 0, .. }
+        ));
+        assert!(
+            node.commands
+                .send(Command::CancelExchange { exchange_id: 0 })
+                .is_ok()
+        );
+        let reason = reply_value(rx).await.unwrap_err();
+        assert!(reason.contains("cancelled"), "{reason}");
+        assert_eq!(node.wait_failure().await, reason);
+    }
+
+    #[tokio::test]
+    async fn late_cancel_after_completed_exchange_still_fails_session() {
+        let (mut node, mut streams) = raw_peers(&["B"]).await;
+        let mut b = streams.pop().unwrap();
+        let rx = node.broadcast(0, b"local");
+        assert!(matches!(
+            recv_remote(&mut b).await,
+            message::Message::Data { exchange_id: 0, .. }
+        ));
+        send_remote(&mut b, message::encode_state(0, b"", b"remote").unwrap()).await;
+        assert!(reply_value(rx).await.is_ok());
+        assert!(
+            node.commands
+                .send(Command::CancelExchange { exchange_id: 0 })
+                .is_ok()
+        );
+        assert!(node.wait_failure().await.contains("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn duplicate_and_skipped_exchange_ids_fail_session() {
+        for ids in [vec![0, 0], vec![1]] {
+            let (mut node, mut streams) = raw_peers(&["B"]).await;
+            let mut b = streams.pop().unwrap();
+            for id in ids {
+                send_remote(&mut b, message::encode_state(id, b"", b"bad").unwrap()).await;
+            }
+            let reason = node.wait_failure().await;
+            assert!(reason.contains("Unexpected exchange ID"), "{reason}");
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_finish_fails_session() {
+        let (mut node, mut streams) = raw_peers(&["B"]).await;
+        let mut b = streams.pop().unwrap();
+        send_remote(&mut b, message::encode_finish(1)).await;
+        let reason = node.wait_failure().await;
+        assert!(reason.contains("Invalid FINISH"), "{reason}");
+    }
+
+    #[tokio::test]
+    async fn finish_before_last_local_batch_completes_is_legal() {
+        // Directly control event ordering; no timing assumptions between readers.
+        let expected = HashSet::from(["B".to_owned(), "C".to_owned()]);
+        let mut peers = PeerConnections::new(Some(&expected));
+        let mut receivers = Vec::new();
+        for (index, session) in [(0, 1), (1, 2)] {
+            let (sender, receiver) = async_mpsc::channel(SEND_QUEUE_SIZE);
+            receivers.push(receiver);
+            peers.live.insert(
+                index,
+                PeerConnection {
+                    sender,
+                    reader: tokio::spawn(future::pending::<()>()),
+                    writer: tokio::spawn(future::pending::<()>()),
+                    session,
+                    next_recv_id: 0,
+                    received_finish: None,
+                    finish_sent: false,
+                },
+            );
+        }
+        let mut early = EarlyMessages::new(EARLY_MAX_MESSAGES, DEFAULT_MAX_EARLY_BYTES);
+        early.reserve_peers(2);
+        let mut slots = Vec::new();
+        let mut next_id = 0;
+        let (reply, rx) = mpsc::channel();
+        let mut pending = Some(PendingExchange {
+            batch: Batch::new(0, peers.layout.clone(), Vec::new()),
+            reply,
+        });
+
+        handle_peer_event(
+            PeerEvent::Data {
+                peer: 0,
+                session: 1,
+                exchange_id: 0,
+                data: Bytes::from_static(b"B"),
+            },
+            &mut peers,
+            &mut early,
+            &mut pending,
+            &mut next_id,
+            &mut slots,
+            false,
+        )
+        .unwrap();
+        handle_peer_event(
+            PeerEvent::Finish {
+                peer: 0,
+                session: 1,
+                next_id: 1,
+            },
+            &mut peers,
+            &mut early,
+            &mut pending,
+            &mut next_id,
+            &mut slots,
+            false,
+        )
+        .unwrap();
+        assert!(pending.is_some());
+        assert_eq!(next_id, 0);
+        handle_peer_event(
+            PeerEvent::Data {
+                peer: 1,
+                session: 2,
+                exchange_id: 0,
+                data: Bytes::from_static(b"C"),
+            },
+            &mut peers,
+            &mut early,
+            &mut pending,
+            &mut next_id,
+            &mut slots,
+            false,
+        )
+        .unwrap();
+        assert!(pending.is_none());
+        assert_eq!(next_id, 1);
+        let received = reply_value(rx).await.unwrap();
+        assert_eq!(received["B"].as_ref(), b"B");
+        assert_eq!(received["C"].as_ref(), b"C");
+
+        for (_, peer) in peers.live.drain() {
+            peer.reader.abort();
+            peer.writer.abort();
+        }
+        drop(receivers);
+    }
+
+    #[tokio::test]
+    async fn normal_finish_and_drain() {
+        let (node, mut streams) = raw_peers(&["B"]).await;
+        let mut b = streams.pop().unwrap();
+        let rx = node.broadcast(0, b"local");
+        assert!(matches!(
+            recv_remote(&mut b).await,
+            message::Message::Data { exchange_id: 0, .. }
+        ));
+        send_remote(&mut b, message::encode_state(0, b"", b"remote").unwrap()).await;
+        assert!(reply_value(rx).await.is_ok());
+
+        let drained = node.drain();
+        assert_eq!(
+            recv_remote(&mut b).await,
+            message::Message::Finish { next_id: 1 }
+        );
+        send_remote(&mut b, message::encode_finish(1)).await;
+        b.shutdown().await.unwrap();
+        assert!(reply_value(drained).await.is_ok());
+        node.stop().await;
+    }
+
+    #[tokio::test]
+    async fn drain_times_out_without_peer_finish() {
+        let (mut node, streams) = raw_peers(&["B"]).await;
+        let (reply, rx) = mpsc::channel();
+        assert!(
+            node.commands
+                .send(Command::Drain {
+                    deadline: Instant::now() + Duration::from_millis(100),
+                    reply,
+                })
+                .is_ok()
+        );
+        assert_eq!(reply_value(rx).await.unwrap_err(), "Drain timed out");
+        assert_eq!(node.wait_failure().await, "Drain timed out");
+        // Keep the peer alive until the timeout, not a TCP disconnect.
+        drop(streams);
+    }
+
+    #[tokio::test]
+    async fn loopback_broadcast_neighborwise_and_concurrent_finish() {
+        // The port probe has the same bind-race limitation as the old test.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let b = RunningNode::start(
+            "B",
+            port,
+            HashMap::from([("A".into(), "127.0.0.1:1".into())]),
+        )
+        .await;
+        let a = RunningNode::start(
+            "A",
+            0,
+            HashMap::from([("B".into(), format!("127.0.0.1:{port}"))]),
+        )
+        .await;
+        a.wait_connected(&["B"]).await;
+        b.wait_connected(&["A"]).await;
+
+        let mut retained = Vec::new();
+        let sizes = [0, 5, 256, 8191, 8192, 128 * 1024, 5];
+        for (iteration, size) in sizes.into_iter().enumerate() {
+            let exchange_id = iteration as u64;
+            let left = vec![0x31; size];
+            let right = vec![0x52; size];
+            let result_a = a.broadcast(exchange_id, &left);
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            let frame_b = message::encode_state(exchange_id, b"", &right).unwrap();
+            let result_b = b.exchange(
+                exchange_id,
+                ExchangeData::Neighborwise(HashMap::from([("A".into(), frame_b.into())])),
             );
             let received_a = reply_value(result_a).await.unwrap();
             let received_b = reply_value(result_b).await.unwrap();
@@ -2428,184 +2743,23 @@ mod optimization_tests {
         for (frame, expected) in retained {
             assert_eq!(&frame[4..], expected.as_slice());
         }
-        let _ = stop_a.send(());
-        let _ = stop_b.send(());
-        a.await.unwrap();
-        b.await.unwrap();
+
+        // Both FINISH requests must be submitted before either wait completes.
+        let drain_a = a.drain();
+        let drain_b = b.drain();
+        assert!(reply_value(drain_a).await.is_ok());
+        assert!(reply_value(drain_b).await.is_ok());
+        a.stop().await;
+        b.stop().await;
     }
-
-    /// Regression: B's future DATA has already been ACKed, while A's unacked
-    /// cache is full. A's failed preflight must leave that future DATA intact.
-    #[tokio::test]
-    async fn early_data_survives_unacked_capacity_failure_and_retry() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let b_address = listener.local_addr().unwrap().to_string();
-        let config = NetworkConfig {
-            max_message_size: DEFAULT_MAX_MESSAGE_SIZE,
-            max_unacked_bytes: DEFAULT_MAX_UNACKED_BYTES,
-            max_early_bytes: DEFAULT_MAX_EARLY_BYTES,
-        };
-        let (commands, command_rx) = async_mpsc::unbounded_channel();
-        let (stop, stop_rx) = oneshot::channel();
-        let (ready, ready_rx) = oneshot::channel();
-        let worker = tokio::spawn(run_network(
-            "A".into(),
-            0,
-            Some(HashSet::from(["B".into()])),
-            "early-test".into(),
-            Some(HashMap::from([("B".into(), b_address)])),
-            None,
-            config,
-            stop_rx,
-            command_rx,
-            ready,
-        ));
-        timeout(Duration::from_secs(10), ready_rx)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let (stream, _) = timeout(Duration::from_secs(10), listener.accept())
-            .await
-            .unwrap()
-            .unwrap();
-        let (_, stream) = handshake(stream, "B").await.unwrap();
-        let (reader, mut writer) = stream.into_split();
-        let mut reader = FrameReader::new(reader);
-        timeout(Duration::from_secs(10), async {
-            loop {
-                let (reply, rx) = mpsc::channel();
-                assert!(commands.send(Command::Peers { reply }).is_ok());
-                if reply_value(rx).await == vec!["B".to_owned()] {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await
-        .unwrap();
-
-        for i in 0..MAX_UNACKED_MESSAGES {
-            let key = Bytes::copy_from_slice(&(i as u64).to_be_bytes());
-            let remote = message::encode_state(&key, b"", b"from B").unwrap();
-            send_message(&mut writer, &remote, config.max_message_size)
-                .await
-                .unwrap();
-            let local = message::encode_state(&key, b"", b"from A").unwrap();
-            let (reply, rx) = mpsc::channel();
-            assert!(
-                commands
-                    .send(Command::Exchange {
-                        key: key.clone(),
-                        data: ExchangeData::Broadcast(local.into()),
-                        reply,
-                    })
-                    .is_ok()
-            );
-            assert_eq!(&reply_value(rx).await.unwrap()["B"][4..], b"from B");
-            let mut data_seen = false;
-            let mut ack_seen = false;
-            while !(data_seen && ack_seen) {
-                let frame = timeout(
-                    Duration::from_secs(10),
-                    reader.recv(config.max_message_size),
-                )
-                .await
-                .unwrap()
-                .unwrap();
-                match message::decode(frame).unwrap() {
-                    message::Message::Data { key: received, .. } => {
-                        assert_eq!(received, key);
-                        data_seen = true;
-                    }
-                    message::Message::Ack { key: received } => {
-                        assert_eq!(received, key);
-                        ack_seen = true;
-                    }
-                }
-            }
-            // Deliberately withhold B's ACK for A's DATA.
-        }
-
-        let key = Bytes::from_static(b"future");
-        let remote = message::encode_state(&key, b"", b"must survive").unwrap();
-        send_message(&mut writer, &remote, config.max_message_size)
-            .await
-            .unwrap();
-        let ack = timeout(
-            Duration::from_secs(10),
-            reader.recv(config.max_message_size),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(
-            message::decode(ack).unwrap(),
-            message::Message::Ack { key: key.clone() }
-        );
-        let local = message::encode_state(&key, b"", b"local future").unwrap();
-        let (reply, rx) = mpsc::channel();
-        assert!(
-            commands
-                .send(Command::Exchange {
-                    key: key.clone(),
-                    data: ExchangeData::Broadcast(local.clone().into()),
-                    reply,
-                })
-                .is_ok()
-        );
-        let reason = reply_value(rx).await.unwrap_err();
-        assert!(reason.contains("Unacknowledged message cache full"));
-
-        let release = message::encode_ack(&0u64.to_be_bytes());
-        send_message(&mut writer, &release, config.max_message_size)
-            .await
-            .unwrap();
-        let result = timeout(Duration::from_secs(10), async {
-            loop {
-                let (reply, rx) = mpsc::channel();
-                assert!(
-                    commands
-                        .send(Command::Exchange {
-                            key: key.clone(),
-                            data: ExchangeData::Broadcast(local.clone().into()),
-                            reply,
-                        })
-                        .is_ok()
-                );
-                match reply_value(rx).await {
-                    Ok(result) => break result,
-                    Err(err) if err.contains("Unacknowledged message cache full") => {
-                        tokio::time::sleep(Duration::from_millis(1)).await;
-                    }
-                    Err(err) => panic!("unexpected exchange failure: {err}"),
-                }
-            }
-        })
-        .await
-        .expect("early DATA was lost during failed preflight");
-        assert_eq!(&result["B"][4..], b"must survive");
-        let _ = stop.send(());
-        worker.await.unwrap();
-    }
-}
-
-#[cfg(test)]
-mod borrowed_frame_tests {
-    use super::*;
 
     #[test]
-    fn borrowed_frame_is_shared_and_cache_counts_full_wire_body() {
+    fn borrowed_frame_is_shared_until_last_writer_reference_drops() {
         Python::initialize();
         Python::attach(|py| {
-            // An immutable exporter makes this Rust-only safety test independent
-            // of NumPy mutation rules. Production uses the prepared NumPy view.
             let exporter = PyBytes::new(py, b"shared-payload");
             let original_ptr = exporter.as_bytes().as_ptr();
-            let key = Bytes::from_static(b"k");
-            let head = message::encode_state(&key, b"meta", &[]).unwrap();
-            let expected_len = head.len() + exporter.as_bytes().len();
-            // SAFETY: immutable bytes, exact exporter, held by the memoryview.
+            let head = message::encode_state(0, b"meta", &[]).unwrap();
             let borrowed = unsafe {
                 BorrowedFrame::new(head, exporter.as_any(), exporter.as_bytes()).unwrap()
             };
@@ -2616,21 +2770,8 @@ mod borrowed_frame_tests {
                 DataFrame::Borrowed(borrowed) => Arc::downgrade(borrowed),
                 _ => unreachable!(),
             };
-            let mut cache = UnackedMessages::default();
-            cache
-                .check_capacity(&key, frame.len(), expected_len)
-                .unwrap();
-            cache.insert(key.clone(), frame);
-            assert_eq!(cache.bytes, expected_len);
-            assert!(
-                cache
-                    .check_capacity(&Bytes::from_static(b"next"), 1, expected_len)
-                    .is_err()
-            );
             drop(exporter);
-            cache.acknowledge(&key);
-            assert_eq!(cache.bytes, 0);
-            // ACK cannot release memory still used by a writer.
+            drop(frame);
             assert!(weak.upgrade().is_some());
             match &writer {
                 DataFrame::Borrowed(frame) => assert_eq!(frame.payload(), b"shared-payload"),
@@ -2647,11 +2788,9 @@ mod borrowed_frame_tests {
         Python::attach(|py| {
             for payload in [b"".as_slice(), b"content".as_slice()] {
                 let exporter = PyBytes::new(py, payload);
-                let key = b"key";
                 let meta = b"metadata";
-                let owned = message::encode_state(key, meta, payload).unwrap();
-                let head = message::encode_state(key, meta, &[]).unwrap();
-                // SAFETY: immutable exporter and its exact byte slice.
+                let owned = message::encode_state(42, meta, payload).unwrap();
+                let head = message::encode_state(42, meta, &[]).unwrap();
                 let borrowed = unsafe {
                     BorrowedFrame::new(head, exporter.as_any(), exporter.as_bytes()).unwrap()
                 };

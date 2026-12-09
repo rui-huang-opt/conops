@@ -1,13 +1,12 @@
 """
 Integration test for per-neighbor DATA frames and ordinary exchanges.
 
-Run after building the Rust extension:
-    python tests/test_neighborwise_exchange.py
+Run: python -m pytest -v tests/test_neighborwise_exchange.py
 """
 
+import socket
 from concurrent.futures import ProcessPoolExecutor
 from multiprocessing import get_context
-import socket
 
 import numpy as np
 
@@ -30,6 +29,8 @@ def available_ports(count: int) -> list[int]:
 def worker(node_id: str, endpoints: dict[str, str]) -> str:
     neighbors = {peer_id: 0.25 for peer_id in NODE_IDS if peer_id != node_id}
     network = Network(node_id, neighbors, peer_endpoints=endpoints)
+
+    success = False
     try:
         network.start()
         network.wait_connected(timeout=20)
@@ -40,34 +41,34 @@ def worker(node_id: str, endpoints: dict[str, str]) -> str:
                 peer_id: np.array([int(node_id), int(peer_id), k], dtype=np.float64)
                 for peer_id in neighbors
             }
+
             incoming = network.neighborwise_exchange(state_map, timeout=15)
+
             assert set(incoming) == set(neighbors)
             for peer_id, state in incoming.items():
-                expected = np.array([int(peer_id), int(node_id), k], dtype=np.float64)
+                expected = np.array(
+                    [int(peer_id), int(node_id), k],
+                    dtype=np.float64,
+                )
                 np.testing.assert_array_equal(state, expected)
 
-            # The existing broadcast path still works between neighborwise calls.
+            # Broadcast and neighborwise exchanges share the same ID counter.
             incoming = network.exchange(
                 np.array([int(node_id), k], dtype=np.int64),
                 timeout=15,
             )
+
+            assert set(incoming) == set(neighbors)
             for peer_id, state in incoming.items():
-                np.testing.assert_array_equal(
-                    actual=state,
-                    desired=np.array([int(peer_id), k], dtype=np.int64),
-                )
+                expected = np.array([int(peer_id), k], dtype=np.int64)
+                np.testing.assert_array_equal(state, expected)
 
-        # Incorrect neighbor maps must fail before any network message is sent.
-        try:
-            network.neighborwise_exchange({})
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("Missing neighbor states were not rejected")
+        success = True
 
-        return node_id
     finally:
-        network.close()
+        network.close(timeout=5.0 if success else 0.0)
+
+    return node_id
 
 
 def test_neighborwise_exchange() -> None:
@@ -82,7 +83,3 @@ def test_neighborwise_exchange() -> None:
         results = [future.result(timeout=90) for future in futures]
 
     assert set(results) == set(NODE_IDS)
-
-
-if __name__ == "__main__":
-    test_neighborwise_exchange()

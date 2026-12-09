@@ -1,13 +1,14 @@
 """
 Smoke tests for ConOps shutdown on persistent loopback connections.
 
-Run with: python tests/test_graceful_close.py
-      or: python -m pytest -v tests/test_graceful_close.py
+Run: python -m pytest -v tests/test_graceful_close.py
+
 Requires the ConOps extension built with maturin develop --release.
 
-The multi-process tests deliberately add no barrier or fixed sleep: each node
-closes immediately after its final exchange. The scripted TCP peer separately
-checks that Rust close() waits for a deliberately withheld DATA acknowledgment.
+The multi-process tests deliberately add no barrier or fixed sleep:
+each node closes immediately after its final exchange. The scripted
+TCP peer separately checks that Rust graceful shutdown waits for
+the peer's matching FINISH.
 """
 
 import socket
@@ -17,6 +18,7 @@ from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, TimeoutE
 from multiprocessing import get_context
 
 import numpy as np
+import pytest
 
 from conops import LiteNetwork, Network
 
@@ -48,25 +50,30 @@ def run_node(backend: str, node_id: str, endpoints: dict[str, str]) -> bool:
             neighbors=neighbors,
             peer_endpoints=local_endpoints,
         )
-        started = False
+
+        success = False
         try:
             network.start()
-            started = True
             network.wait_connected(timeout=TIMEOUT)
 
             for k in range(N_EXCHANGES):
                 state = np.full(4096, 100 * int(node_id) + k, dtype=np.float64)
                 received = network.exchange(state, timeout=TIMEOUT)
+
                 assert set(received) == set(neighbors)
                 for peer_id, value in received.items():
                     np.testing.assert_array_equal(
-                        value, np.full_like(state, 100 * int(peer_id) + k)
+                        value,
+                        np.full_like(state, 100 * int(peer_id) + k),
                     )
-            return True
+
+            success = True
+
         finally:
-            # No inter-node synchronization before closing. This is the
-            # regression case for closing while another node is still active.
-            network.close(timeout=10.0 if started else 0.0)
+            # No inter-node synchronization before closing.
+            network.close(timeout=10.0 if success else 0.0)
+
+        return True
 
     if backend == "Lite":
         network = LiteNetwork(
@@ -74,19 +81,23 @@ def run_node(backend: str, node_id: str, endpoints: dict[str, str]) -> bool:
             neighbors=neighbors,
             peer_endpoints=local_endpoints,
         )
+
         try:
             for k in range(N_EXCHANGES):
                 state = np.full(4096, 100 * int(node_id) + k, dtype=np.float64)
                 received = network.exchange(state)
+
                 assert set(received) == set(neighbors)
                 for peer_id, value in received.items():
                     np.testing.assert_array_equal(
-                        value, np.full_like(state, 100 * int(peer_id) + k)
+                        value,
+                        np.full_like(state, 100 * int(peer_id) + k),
                     )
+
             return True
+
         finally:
-            # Lite has no application-level ACK guarantee; exercise its
-            # normal best-effort closing path without assuming one.
+            # LiteNetwork does not use a FINISH handshake.
             network.close()
 
     raise ValueError(f"Unknown backend: {backend}")
@@ -97,6 +108,7 @@ def run_processes(backend: str) -> None:
         node_id: f"tcp://127.0.0.1:{port}"
         for node_id, port in zip(NODES, available_ports(len(NODES)))
     }
+
     ctx = get_context("spawn")
     with ProcessPoolExecutor(max_workers=len(NODES), mp_context=ctx) as executor:
         tasks = [
@@ -117,11 +129,13 @@ def recv_exact(sock: socket.socket, n: int) -> bytes:
     data = bytearray(n)
     view = memoryview(data)
     offset = 0
+
     while offset < n:
         received = sock.recv_into(view[offset:])
         if received == 0:
             raise EOFError("TCP connection closed")
         offset += received
+
     return bytes(data)
 
 
@@ -136,12 +150,13 @@ def send_frame(sock: socket.socket, frame: bytes) -> None:
     sock.sendall(struct.pack("!I", len(frame)) + frame)
 
 
-def test_rust_close_waits_for_ack() -> None:
-    """Closing must wait for the peer's DATA ACK, not just exchange return."""
+def test_rust_close_waits_for_finish() -> None:
+    """Closing must wait for the peer's matching FINISH."""
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.bind(("127.0.0.1", 0))
     listener.listen(1)
     listener.settimeout(TIMEOUT)
+
     port1 = available_ports(1)[0]
     port2 = listener.getsockname()[1]
     endpoints = {
@@ -149,46 +164,51 @@ def test_rust_close_waits_for_ack() -> None:
         "2": f"tcp://127.0.0.1:{port2}",
     }
 
-    got_local_ack = threading.Event()
-    release_ack = threading.Event()
-    finish_peer = threading.Event()
-    close_started = threading.Event()
+    got_local_finish = threading.Event()
+    release_finish = threading.Event()
 
     def fake_peer() -> None:
         try:
             conn, _ = listener.accept()
             with conn:
                 conn.settimeout(TIMEOUT)
-                assert recv_frame(conn) == b"HELLO2 1"
-                send_frame(conn, b"HELLO2 2")
 
+                assert recv_frame(conn) == b"HELLO3 1"
+                send_frame(conn, b"HELLO3 2")
+
+                # DATA: type | exchange ID | metadata length |
+                #       metadata | payload.
                 data = recv_frame(conn)
-                assert len(data) >= 7 and data[0] == 0  # DATA frame
-                key_size = struct.unpack_from("!H", data, 1)[0]
-                key = data[3 : 3 + key_size]
+                assert len(data) >= 13
+                assert data[0] == 0
 
-                assert key_size == 8
-                assert key == (0).to_bytes(8, "big")
+                exchange_id = struct.unpack_from("!Q", data, 1)[0]
+                assert exchange_id == 0
 
-                body_start = 3 + key_size
-                meta_size = struct.unpack_from("!I", data, body_start)[0]
-                end_of_meta = body_start + 4 + meta_size
+                meta_size = struct.unpack_from("!I", data, 9)[0]
+                end_of_meta = 13 + meta_size
                 assert end_of_meta <= len(data)
 
-                # Reply using the original metadata and a different float64.
-                response = data[:end_of_meta] + np.array([222.0]).tobytes()
+                # Reply using the same metadata and a different value.
+                response = (
+                    data[:end_of_meta] + np.array([222.0], dtype=np.float64).tobytes()
+                )
                 send_frame(conn, response)
 
-                ack = b"\x01" + struct.pack("!H", key_size) + key
-                assert recv_frame(conn) == ack  # Our response was acknowledged.
-                got_local_ack.set()
+                # One completed exchange: next_id == 1.
+                finish = struct.pack("!BQ", 2, 1)
 
-                # Deliberately hold back the ACK for the original DATA.
-                if not release_ack.wait(TIMEOUT):
-                    raise AssertionError("Test did not release the withheld ACK")
-                send_frame(conn, ack)
-                if not finish_peer.wait(TIMEOUT):
-                    raise AssertionError("Test did not finish closing")
+                assert recv_frame(conn) == finish
+                got_local_finish.set()
+
+                # Deliberately withhold the peer's FINISH.
+                assert release_finish.wait(
+                    TIMEOUT
+                ), "Test did not release the withheld FINISH"
+
+                send_frame(conn, finish)
+                conn.shutdown(socket.SHUT_WR)
+
         finally:
             listener.close()
 
@@ -197,49 +217,65 @@ def test_rust_close_waits_for_ack() -> None:
         neighbors={"2": 1.0},
         peer_endpoints=endpoints,
     )
+
     close_future = None
+
     with ThreadPoolExecutor(max_workers=2) as executor:
         peer_future = executor.submit(fake_peer)
+
         try:
             network.start()
             network.wait_connected(timeout=TIMEOUT)
+
             received = network.exchange(np.array([111.0]), timeout=TIMEOUT)
+            assert set(received) == {"2"}
             np.testing.assert_array_equal(received["2"], [222.0])
-            assert got_local_ack.wait(TIMEOUT)
 
-            def close_network() -> None:
-                close_started.set()
-                network.close(timeout=10.0)
+            close_future = executor.submit(network.close, timeout=10.0)
 
-            close_future = executor.submit(close_network)
-            assert close_started.wait(TIMEOUT)
-            # An assertion timeout is intentional fault injection, NOT a
-            # synchronization barrier or an arbitrary benchmark sleep.
-            try:
+            assert got_local_finish.wait(TIMEOUT)
+
+            # Closing must remain blocked until the peer sends FINISH.
+            with pytest.raises(TimeoutError):
                 close_future.result(timeout=0.2)
-            except TimeoutError:
-                pass
-            else:
-                raise AssertionError("Network.close() returned before the DATA ACK")
 
-            release_ack.set()
+            assert not close_future.done()
+
+            release_finish.set()
             close_future.result(timeout=TIMEOUT)
+
         finally:
-            release_ack.set()
-            finish_peer.set()
+            release_finish.set()
+
             if close_future is None:
                 network.close(timeout=0)
-            peer_future.result(timeout=TIMEOUT)
+
+        peer_future.result(timeout=TIMEOUT)
 
 
 def test_close_without_start() -> None:
-    """The immediate close path must work before the worker is started."""
+    """Closing an inactive network must be safe and idempotent."""
     network = Network(node_id="1", neighbors={})
-    network.close(timeout=0)
+
+    network.close()
+    network.close()
 
 
-if __name__ == "__main__":
-    test_rust_close_after_exchange()
-    test_lite_close_after_exchange()
-    test_rust_close_waits_for_ack()
-    test_close_without_start()
+def test_close_before_connected() -> None:
+    """An incompletely initialized network must close without FINISH."""
+    port1, port2 = available_ports(2)
+    endpoints = {
+        "1": f"tcp://127.0.0.1:{port1}",
+        "2": f"tcp://127.0.0.1:{port2}",
+    }
+
+    network = Network(
+        node_id="2",
+        neighbors={"1": 1.0},
+        peer_endpoints=endpoints,
+    )
+
+    try:
+        network.start()
+    finally:
+        network.close()

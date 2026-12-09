@@ -1,13 +1,14 @@
 """
-Test neighbor-specific DATA replay after a TCP disconnection.
+Test ConOps fail-fast behavior during neighborwise exchanges.
 
-Run from the project root after installing the Rust extension:
-    python tests/test_neighborwise_reconnect.py
+Three nodes form a chain: 1 -- 2 -- 3. A local TCP proxy sits only on the
+2 -- 3 connection. At exchange ID 2, it drops DATA in both directions
+and closes the TCP connection.
 
-Three nodes form a chain: 1 -- 2 -- 3. A local proxy sits ONLY on the
-2 -- 3 connection. At exchange ID 2, it drops DATA in both directions,
-closes that TCP session, and forwards the later reconnect/replay traffic.
-No root access, mDNS, external services, or Rust source changes are required.
+Nodes 2 and 3 must fail their current exchanges. Node 1 must also fail
+when node 2 terminates its session. Subsequent exchanges must be rejected.
+
+Run: python -m pytest -v tests/test_neighborwise_disconnect.py
 """
 
 from concurrent.futures import ProcessPoolExecutor
@@ -17,13 +18,13 @@ import struct
 import threading
 
 import numpy as np
+import pytest
 
 from conops import Network
 
 NODE_IDS = ("1", "2", "3")
 NEIGHBORS = {"1": ("2",), "2": ("1", "3"), "3": ("2",)}
 CUT_EXCHANGE_ID = 2
-N_EXCHANGES = 6
 EXCHANGE_TIMEOUT = 25.0
 
 
@@ -51,11 +52,11 @@ def recv_exact(sock: socket.socket, count: int) -> bytes:
 
 
 class FaultProxy:
-    """Drop one DATA frame per direction at a specified exchange ID."""
+    """TCP forwarding proxy that drops both DATA frames of one exchange."""
 
     def __init__(self, target_port: int, cut_id: int):
         self.target_port = target_port
-        self.cut_key = cut_id.to_bytes(8, "big")
+        self.cut_id = cut_id
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.listener.bind(("127.0.0.1", 0))
@@ -68,7 +69,6 @@ class FaultProxy:
         self._lock = threading.Lock()
         self._seen: set[str] = set()
         self._connections: list[tuple[socket.socket, socket.socket]] = []
-        self.connection_count = 0
         self._accept_thread = threading.Thread(target=self._accept, daemon=True)
 
     def __enter__(self):
@@ -86,7 +86,7 @@ class FaultProxy:
 
     @property
     def did_cut(self) -> bool:
-        return self._cut.is_set() and self._seen == {"2->3", "3->2"}
+        return self._cut.is_set()
 
     @staticmethod
     def _close_pair(pair: tuple[socket.socket, socket.socket]) -> None:
@@ -98,13 +98,13 @@ class FaultProxy:
             sock.close()
 
     def _is_cut_data(self, frame: bytes) -> bool:
-        # DATA: type (u8=0) | key length (u16 BE) | exchange ID (u64 BE) | payload.
-        # HELLO and ACK frames must be forwarded without modification.
-        if len(frame) < 11 or frame[0] != 0:
-            return False
-
-        key_length = struct.unpack_from("!H", frame, 1)[0]
-        return key_length == 8 and frame[3:11] == self.cut_key
+        # DATA: type (u8) | exchange ID (u64 BE) |
+        #       metadata length (u32 BE) | metadata | payload.
+        return (
+            len(frame) >= 13
+            and frame[0] == 0
+            and struct.unpack_from("!Q", frame, 1)[0] == self.cut_id
+        )
 
     def _accept(self) -> None:
         while not self._stop.is_set():
@@ -121,23 +121,24 @@ class FaultProxy:
                 )
                 client.settimeout(None)
                 server.settimeout(None)
-            except OSError as exc:
-                print(f"[proxy] Connection to node 3 failed: {exc}", flush=True)
+            except OSError:
+                # The target node may not have started yet.
                 client.close()
                 continue
 
             pair = (client, server)
             with self._lock:
-                self.connection_count += 1
-                count = self.connection_count
+                if self._stop.is_set():
+                    self._close_pair(pair)
+                    return
                 self._connections.append(pair)
-            print(f"[proxy] TCP session #{count}", flush=True)
 
             threading.Thread(
                 target=self._relay,
                 args=(client, server, "2->3", pair),
                 daemon=True,
             ).start()
+
             threading.Thread(
                 target=self._relay,
                 args=(server, client, "3->2", pair),
@@ -154,25 +155,34 @@ class FaultProxy:
         try:
             while not self._stop.is_set():
                 prefix = recv_exact(source, 4)
-                frame = recv_exact(source, struct.unpack("!I", prefix)[0])
+                size = struct.unpack("!I", prefix)[0]
+                frame = recv_exact(source, size)
 
                 if not self._cut.is_set() and self._is_cut_data(frame):
                     with self._lock:
                         self._seen.add(direction)
                         print(
-                            f"[proxy] Dropped exchange {CUT_EXCHANGE_ID} DATA ({direction})",
+                            f"[proxy] Intercepted exchange "
+                            f"{self.cut_id} ({direction})",
                             flush=True,
                         )
-                        if len(self._seen) == 2 and not self._cut.is_set():
-                            self._cut.set()
-                            self._close_pair(pair)
 
-                    # Keep the first direction blocked until both frames were dropped.
+                        if len(self._seen) == 2:
+                            print(
+                                "[proxy] Dropping both DATA frames "
+                                "and disconnecting TCP",
+                                flush=True,
+                            )
+                            self._cut.set()
+
+                    # Neither DATA frame is forwarded.
+                    # Wait until both directions have been intercepted.
                     self._cut.wait(timeout=EXCHANGE_TIMEOUT)
                     return
 
                 destination.sendall(prefix)
                 destination.sendall(frame)
+
         except (OSError, EOFError):
             pass
         finally:
@@ -184,10 +194,13 @@ def make_data(sender: str, destination: str, step: int) -> np.ndarray:
     return np.array([int(sender), int(destination), step], dtype=np.int64)
 
 
-def worker(node_id: str, endpoints: dict[str, str]) -> str:
+def worker(
+    node_id: str,
+    endpoints: dict[str, str],
+) -> tuple[str, int]:
     neighbors = {peer: 0.5 for peer in NEIGHBORS[node_id]}
 
-    # Static endpoints must cover only self + this node's actual neighbors.
+    # Static endpoints must cover only self + actual neighbors.
     local_endpoints = {peer: endpoints[peer] for peer in (node_id, *neighbors)}
     network = Network(node_id, neighbors, peer_endpoints=local_endpoints)
 
@@ -195,44 +208,89 @@ def worker(node_id: str, endpoints: dict[str, str]) -> str:
         network.start()
         network.wait_connected(timeout=20)
 
-        for step in range(N_EXCHANGES):
+        # Node 1 may observe the failure one exchange later than nodes 2 and 3.
+        for step in range(CUT_EXCHANGE_ID + 2):
             to_neighbors = {peer: make_data(node_id, peer, step) for peer in neighbors}
-            received = network.neighborwise_exchange(
-                to_neighbors,
-                timeout=EXCHANGE_TIMEOUT,
-            )
+
+            try:
+                received = network.neighborwise_exchange(
+                    to_neighbors,
+                    timeout=EXCHANGE_TIMEOUT,
+                )
+
+            except RuntimeError as exc:
+                reason = str(exc)
+
+                if node_id == "2":
+                    assert "Peer 3 disconnected" in reason, reason
+
+                elif node_id == "3":
+                    assert "Peer 2 disconnected" in reason, reason
+
+                else:
+                    # The writer may close before its disconnect event
+                    # is processed by the network worker.
+                    assert "Peer 2 disconnected" in reason or (
+                        "Cannot queue message to 2:" in reason and "closed" in reason
+                    ), reason
+
+                # A failed session must reject subsequent exchanges.
+                with pytest.raises(RuntimeError):
+                    network.neighborwise_exchange(
+                        to_neighbors,
+                        timeout=EXCHANGE_TIMEOUT,
+                    )
+
+                return node_id, step
 
             assert set(received) == set(neighbors)
+
             for peer, actual in received.items():
-                np.testing.assert_array_equal(actual, make_data(peer, node_id, step))
+                np.testing.assert_array_equal(
+                    actual,
+                    make_data(peer, node_id, step),
+                )
 
-        return node_id
+        raise AssertionError(f"Node {node_id} did not fail after disconnection")
+
     finally:
-        network.close()
+        # Failed sessions must be closed without a FINISH handshake.
+        network.close(timeout=0)
 
 
-def test_neighborwise_reconnect() -> None:
+def test_neighborwise_disconnect() -> None:
     ports = available_ports(len(NODE_IDS))
     endpoints = {node: f"tcp://127.0.0.1:{port}" for node, port in zip(NODE_IDS, ports)}
 
     with FaultProxy(ports[2], CUT_EXCHANGE_ID) as proxy:
-        # Smaller node IDs initiate TCP connections. Node 2 initiates to 3,
-        # so only its configured endpoint for node 3 goes through the proxy.
+        # Node 2 initiates the connection to node 3.
+        # Only this connection is routed through the fault proxy.
         node2_endpoints = dict(endpoints)
         node2_endpoints["3"] = f"tcp://127.0.0.1:{proxy.port}"
 
         ctx = get_context("spawn")
-        with ProcessPoolExecutor(max_workers=len(NODE_IDS), mp_context=ctx) as pool:
+        with ProcessPoolExecutor(
+            max_workers=len(NODE_IDS),
+            mp_context=ctx,
+        ) as pool:
             futures = [
-                pool.submit(worker, node, node2_endpoints if node == "2" else endpoints)
+                pool.submit(
+                    worker,
+                    node,
+                    node2_endpoints if node == "2" else endpoints,
+                )
                 for node in NODE_IDS
             ]
             results = [future.result(timeout=90) for future in futures]
 
-        assert set(results) == set(NODE_IDS)
+        failed_at = dict(results)
+
+        assert set(failed_at) == set(NODE_IDS)
         assert proxy.did_cut, "The proxy did not drop DATA in both directions"
-        assert proxy.connection_count >= 2, "The 2 -- 3 link did not reconnect"
 
+        # Both directly affected nodes must fail at the injected exchange.
+        assert failed_at["2"] == CUT_EXCHANGE_ID
+        assert failed_at["3"] == CUT_EXCHANGE_ID
 
-if __name__ == "__main__":
-    test_neighborwise_reconnect()
+        # Node 1 observes the failure indirectly through node 2.
+        assert CUT_EXCHANGE_ID - 1 <= failed_at["1"] <= CUT_EXCHANGE_ID + 1

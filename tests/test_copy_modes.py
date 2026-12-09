@@ -1,8 +1,8 @@
 """
 Three-process smoke test for Rust exchange(copy=True/False).
 
-Run with: python tests/test_copy_modes.py
-      or: python -m pytest -v tests/test_copy_modes.py
+Run: python -m pytest -v tests/test_copy_modes.py
+
 Requires the ConOps extension built with maturin develop --release.
 
 Covers broadcast, neighborwise, laplacian, and weighted_mix. Sent buffers are
@@ -47,10 +47,9 @@ def run_node(node_id: str, endpoints: dict[str, str]) -> bool:
         neighbors=neighbors,
         peer_endpoints=endpoints,
     )
-    started = False
+    success = False
     try:
         network.start()
-        started = True
         network.wait_connected(timeout=TIMEOUT)
 
         for copy in (True, False):
@@ -65,7 +64,7 @@ def run_node(node_id: str, endpoints: dict[str, str]) -> bool:
                     )
 
                 # Replace the name with a NEW array; do not mutate the
-                # original storage, which may still be retained for replay.
+                # original storage, which may still be used by background writers.
                 state = state + 1.0
 
                 # Neighborwise: each neighbor receives a distinct payload.
@@ -92,7 +91,7 @@ def run_node(node_id: str, endpoints: dict[str, str]) -> bool:
                     )
                     np.testing.assert_array_equal(value, expected)
 
-                # These convenience methods must forward the copy option.
+                # Exercise the convenience methods in both copy modes.
                 x = np.full(32, float(node_id), dtype=np.float64)
                 laplacian = network.laplacian(x, timeout=TIMEOUT, copy=copy)
                 expected_laplacian = len(neighbors) * int(node_id) - sum(
@@ -110,9 +109,12 @@ def run_node(node_id: str, endpoints: dict[str, str]) -> bool:
                 del state_map, state
                 gc.collect()
 
-        return True
+        success = True
+
     finally:
-        network.close(timeout=10.0 if started else 0.0)
+        network.close(timeout=10.0 if success else 0.0)
+
+    return True
 
 
 def test_copy_modes() -> None:
@@ -124,7 +126,3 @@ def test_copy_modes() -> None:
     with ProcessPoolExecutor(max_workers=len(NODES), mp_context=ctx) as executor:
         tasks = [executor.submit(run_node, node_id, endpoints) for node_id in NODES]
         assert all(task.result(timeout=90) for task in tasks)
-
-
-if __name__ == "__main__":
-    test_copy_modes()

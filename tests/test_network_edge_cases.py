@@ -1,18 +1,17 @@
 """
 Boundary tests for ConOps neighborwise_exchange() with automatic exchange IDs.
 
-Run from the project root, after installing the Rust extension:
-    python tests/test_network_edge_cases.py
+Uses static loopback endpoints without requiring multicast or mDNS.
 
-Uses static loopback endpoints; does not require multicast/mDNS or pytest.
+Run: python -m pytest -v tests/test_network_edge_cases.py
 """
 
 import socket
 from concurrent.futures import ProcessPoolExecutor
 from multiprocessing import get_context
-from unittest import TestCase
 
 import numpy as np
+import pytest
 
 from conops import Network
 
@@ -33,35 +32,40 @@ def available_ports(count: int) -> list[int]:
 
 def test_local_validation() -> None:
     """Invalid inputs must fail locally without requiring a TCP connection."""
-    check = TestCase()
     network = Network("1", neighbors={"2": 0.5, "3": 0.5})
     state = np.array([1.0], dtype=np.float64)
     valid = {"2": state, "3": state}
 
     try:
-        for state_map, label in (
-            ({}, "missing both neighbors"),
-            ({"2": state}, "missing one neighbor"),
-            ({**valid, "4": state}, "unexpected neighbor"),
+        for state_map in (
+            {},
+            {"2": state},
+            {**valid, "4": state},
         ):
-            with check.assertRaises(ValueError, msg=label):
+            with pytest.raises(ValueError, match="state_map must cover exactly"):
                 network.neighborwise_exchange(state_map)
 
         # Valid input cannot be exchanged before the network is started.
-        with check.assertRaisesRegex(RuntimeError, "Node is not started"):
+        with pytest.raises(RuntimeError, match="Node is not started"):
             network.neighborwise_exchange(valid)
 
-        with check.assertRaises(TypeError):
+        with pytest.raises(TypeError):
             network.neighborwise_exchange(
                 {"2": np.array([object()], dtype=object), "3": state}
             )
+
     finally:
         network.close(timeout=0)
 
     # A small frame limit must be checked before queuing DATA.
-    limited = Network("1", neighbors={"2": 0.5}, max_message_size=128)
+    limited = Network(
+        "1",
+        neighbors={"2": 0.5},
+        max_message_size=128,
+    )
+
     try:
-        with check.assertRaises(ValueError):
+        with pytest.raises(ValueError, match="Message too large"):
             limited.neighborwise_exchange({"2": np.arange(100, dtype=np.float64)})
     finally:
         limited.close(timeout=0)
@@ -93,12 +97,14 @@ def worker(node_id: str, endpoints: dict[str, str]) -> str:
     neighbors = {other: 0.25 for other in NODE_IDS if other != node_id}
     network = Network(node_id, neighbors, peer_endpoints=endpoints)
 
+    success = False
     try:
         network.start()
         network.wait_connected(timeout=20)
 
         for case in range(6):
             state_map = {peer: make_state(node_id, peer, case) for peer in neighbors}
+
             received = network.neighborwise_exchange(
                 state_map,
                 timeout=EXCHANGE_TIMEOUT,
@@ -114,10 +120,10 @@ def worker(node_id: str, endpoints: dict[str, str]) -> str:
         # Only node 1 makes invalid calls. These must not consume an
         # exchange ID or invalidate the session.
         if node_id == "1":
-            with TestCase().assertRaises(ValueError):
+            with pytest.raises(ValueError, match="state_map must cover exactly"):
                 network.neighborwise_exchange({})
 
-            with TestCase().assertRaises(ValueError):
+            with pytest.raises(ValueError, match="timeout"):
                 network.neighborwise_exchange(
                     {peer: make_state(node_id, peer, 0) for peer in neighbors},
                     timeout=-1,
@@ -125,6 +131,7 @@ def worker(node_id: str, endpoints: dict[str, str]) -> str:
 
         # Every node must still use the same next internal exchange ID.
         state_map = {peer: make_state(node_id, peer, 0) for peer in neighbors}
+
         received = network.neighborwise_exchange(
             state_map,
             timeout=EXCHANGE_TIMEOUT,
@@ -133,11 +140,16 @@ def worker(node_id: str, endpoints: dict[str, str]) -> str:
         assert set(received) == set(neighbors)
         for peer, actual in received.items():
             expected = make_state(peer, node_id, 0)
+            assert actual.shape == expected.shape
+            assert actual.dtype == expected.dtype
             np.testing.assert_array_equal(actual, expected)
 
-        return node_id
+        success = True
+
     finally:
-        network.close()
+        network.close(timeout=5.0 if success else 0.0)
+
+    return node_id
 
 
 def test_array_roundtrips() -> None:
@@ -152,6 +164,34 @@ def test_array_roundtrips() -> None:
     assert set(results) == set(NODE_IDS)
 
 
-if __name__ == "__main__":
-    test_local_validation()
-    test_array_roundtrips()
+def test_exchange_timeout() -> None:
+    """A submitted exchange that times out must invalidate the session."""
+    port1, port2 = available_ports(2)
+    endpoints = {
+        "1": f"tcp://127.0.0.1:{port1}",
+        "2": f"tcp://127.0.0.1:{port2}",
+    }
+
+    network1 = Network("1", {"2": 1.0}, peer_endpoints=endpoints)
+    network2 = Network("2", {"1": 1.0}, peer_endpoints=endpoints)
+
+    try:
+        network1.start()
+        network2.start()
+
+        network1.wait_connected(timeout=20)
+        network2.wait_connected(timeout=20)
+
+        state = np.array([1.0], dtype=np.float64)
+
+        # Node 2 remains connected but does not participate in the exchange.
+        with pytest.raises(TimeoutError, match="Exchange timed out"):
+            network1.exchange(state, timeout=0.5)
+
+        # The timed-out exchange must invalidate the session.
+        with pytest.raises(RuntimeError):
+            network1.exchange(state, timeout=EXCHANGE_TIMEOUT)
+
+    finally:
+        network1.close(timeout=0)
+        network2.close(timeout=0)

@@ -12,7 +12,6 @@ class CoreNetwork:
         peer_endpoints: dict[str, str] | None = None,
         interface: str | None = None,
         max_message_size: int = 64 * 1024 * 1024,
-        max_unacked_bytes: int = 128 * 1024 * 1024,
         max_early_bytes: int = 128 * 1024 * 1024,
     ) -> None: ...
     def start(self) -> None: ...

@@ -1,7 +1,8 @@
 """
 Three-process smoke test for automatic exchange IDs and early DATA.
 
-Run with: python tests/test_auto_exchange_ids.py
+Run: python -m pytest -v tests/test_auto_exchange_ids.py
+
 Requires ConOps built with maturin develop --release.
 """
 
@@ -26,13 +27,15 @@ def run_node(node_id: str, endpoints: dict[str, str]) -> bool:
         neighbors=neighbors,
         peer_endpoints=local_endpoints,
     )
+
+    success = False
     try:
         network.start()
         network.wait_connected(timeout=15)
 
         for step in range(N_STEPS):
-            # Hold one end of the chain back so the middle node buffers
-            # a future message from its faster neighbor.
+            # Delay one end of the chain to encourage early DATA arrival
+            # at the middle node.
             if node_id == "3" and step == 0:
                 time.sleep(0.1)
 
@@ -50,9 +53,12 @@ def run_node(node_id: str, endpoints: dict[str, str]) -> bool:
                 expected = np.full_like(state, int(peer_id) * 100 + step)
                 np.testing.assert_array_equal(value, expected)
 
-        return True
+        success = True
+
     finally:
-        network.close()
+        network.close(timeout=5.0 if success else 0.0)
+
+    return True
 
 
 def find_ports(n: int) -> list[int]:
@@ -77,7 +83,3 @@ def test_auto_exchange_ids() -> None:
     with ProcessPoolExecutor(max_workers=len(NEIGHBORS), mp_context=ctx) as executor:
         tasks = [executor.submit(run_node, node_id, endpoints) for node_id in NEIGHBORS]
         assert all(task.result(timeout=60) for task in tasks)
-
-
-if __name__ == "__main__":
-    test_auto_exchange_ids()
