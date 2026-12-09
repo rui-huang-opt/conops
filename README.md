@@ -7,10 +7,9 @@
 It provides two communication implementations:
 
 - **`Network`** — a Rust-backed TCP implementation with neighbor discovery, automatic exchange IDs, acknowledgment-based message tracking, and connection recovery.
+- **`LiteNetwork`** — the original Python/ZeroMQ-based implementation, retained for lightweight experiments, backward compatibility, and reproducibility of earlier research results.
 
-- **`LiteNetwork`** — the original Python/ZeroMQ-based implementation, retained for backward compatibility and reproducibility of earlier research results. It provides a simpler communication mechanism without explicit message matching or recovery.
-
-Both implementations offer a similar interface for exchanging NumPy arrays and performing common consensus operations.
+Both implementations provide a similar interface for exchanging NumPy arrays and performing common consensus operations.
 
 ## Installation
 
@@ -18,7 +17,7 @@ Both implementations offer a similar interface for exchanging NumPy arrays and p
 
 Precompiled wheels are available from [GitHub Releases](https://github.com/rui-huang-opt/conops/releases).
 
-Download the wheel compatible with your Python version and platform, then install it using:
+Download a compatible wheel and install it using:
 
 ```bash
 pip install ./conops-*.whl
@@ -28,7 +27,7 @@ Prebuilt wheels do not require a Rust toolchain. Currently, wheels are provided 
 
 ### Installation from Source
 
-Alternatively, install directly from GitHub:
+Install directly from GitHub:
 
 ```bash
 pip install git+https://github.com/rui-huang-opt/conops.git
@@ -42,28 +41,19 @@ cd conops
 pip install -e .
 ```
 
-**Note:** Installing from source builds the Rust extension. Pip may automatically provision a Rust toolchain during installation, so Rust does not always need to be installed beforehand. For local development, `maturin develop --release` requires Maturin and a working Rust toolchain to be available in the current environment.
+Installing from source builds the Rust extension. The build backend may automatically provision a Rust toolchain. For local development with Rust and Maturin installed, `maturin develop --release` can be used to build an optimized version.
 
-## Undirected Graphs
+## Graph Topology
 
-An undirected graph is defined by
+An undirected communication graph is represented by
 
 $$
 \mathcal{G} = (\mathcal{V}, \mathcal{E}),
 $$
 
-where $\mathcal{V}$ is the set of nodes and $\mathcal{E}$ is the set of unordered edges. An edge $(u,v)$ represents a communication link between nodes $u$ and $v$.
+where $\mathcal{V}$ is the set of nodes and $\mathcal{E}$ is the set of unordered edges.
 
-### Ring Topology
-
-For a five-node ring,
-
-$$
-\mathcal{V}=\{1,2,3,4,5\},\qquad
-\mathcal{E}=\{(1,2),(2,3),(3,4),(4,5),(5,1)\}.
-$$
-
-Create the topology using `Graph`:
+For example, a five-node ring can be constructed using `Graph`:
 
 ```python
 from conops import Graph
@@ -79,132 +69,7 @@ print(graph["1"])
 
 ![Ring topology](docs/images/ring_topology.png)
 
-## Deploying a Network
-
-Each node needs only its own `node_id` and a dictionary mapping neighbor IDs to edge weights. Nodes run independently, without a central communication server.
-
-The Rust-backed `Network` supports two connection modes:
-
-- **Automatic discovery (default):** UDP scouting discovers configured neighbors through multicast SCOUT requests and unicast HELLO responses.
-
-- **Manual configuration:** `peer_endpoints` supplies TCP addresses directly, which is useful on servers and in Kubernetes environments where multicast discovery may not be available.
-
-For example, a node may be initialized as follows:
-
-```python
-from conops import Network
-
-network = Network(
-    node_id="1",
-    neighbors={"2": 0.45, "5": 0.45},
-    group_id="consensus-demo",
-)
-
-network.start()
-network.wait_connected(timeout=30)
-```
-
-### Selecting a Network Interface
-
-On machines with multiple network interfaces, the optional `interface` parameter specifies the network interface used for UDP discovery and TCP communication:
-
-```python
-network = Network(
-    node_id="1",
-    neighbors={"2": 0.45, "5": 0.45},
-    interface="wlan1",
-)
-```
-
-The specified interface must have exactly one IPv4 address. When omitted, the operating system determines the network interfaces used for communication.
-
-This option applies to both automatic discovery and manually configured TCP connections.
-
-For cross-platform compatibility, interface selection is implemented using the IPv4 address assigned to the specified interface rather than binding sockets directly to the physical network device. Consequently, it does not strictly guarantee that traffic traverses the specified physical interface, as the actual network path remains subject to the operating system's routing configuration.
-
-Once connected, the node can exchange NumPy arrays and apply operators such as `laplacian()` and `weighted_mix()`.
-
-The Rust-backed `Network` assigns an internal, monotonically increasing exchange ID automatically. No explicit `key` argument is required or supported:
-
-```python
-network.exchange(x)
-network.laplacian(x)
-network.laplacian(y)
-```
-
-Each successful call advances the internal exchange ID, including calls to `exchange()`, `neighborwise_exchange()`, `laplacian()`, and `weighted_mix()`. All participating neighbors must invoke matching communication operations in the same logical order. If an exchange fails, the exchange session is invalidated; close and restart the network before beginning a new session.
-
-When configured manually, `peer_endpoints` maps the local node and its neighbors to endpoints, for example:
-
-```python
-peer_endpoints = {
-    "1": "tcp://node-1:5001",
-    "2": "tcp://node-2:5002",
-    "5": "tcp://node-5:5005",
-}
-
-network = Network(
-    node_id="1",
-    neighbors={"2": 0.45, "5": 0.45},
-    peer_endpoints=peer_endpoints,
-)
-```
-
-Here, `node-1`, `node-2`, and `node-5` are example hostnames; they must resolve to reachable machines or containers.
-
-### Copy Behavior
-
-The Rust-backed `Network` supports an optional `copy` parameter in `exchange()`, `neighborwise_exchange()`, `laplacian()`, and `weighted_mix()`.
-
-By default, `copy=True` creates a snapshot of the outgoing payload, allowing the communication backend to retain the data for asynchronous transmission and potential retransmission without depending on subsequent modifications to the original array.
-
-Setting `copy=False` avoids this additional payload copy and may reduce memory overhead, particularly when exchanging large NumPy arrays.
-
-```python
-network.exchange(x, copy=False)
-network.laplacian(x, copy=False)
-```
-
-With `copy=False`, the communication backend retains a reference to the underlying payload while it may still be needed for transmission or retransmission. Consequently, the payload must remain unchanged during this period, potentially even after the exchange method returns.
-
-This is generally compatible with out-of-place updates commonly used in iterative optimization algorithms:
-
-```python
-x = x - alpha * grad
-```
-
-Such updates create a new array without modifying the previously sent data. However, this is not a universal safety guarantee. In-place operations, modifications through shared views, or reuse of buffers by custom transforms may alter data still being transmitted.
-
-```python
-# Potentially unsafe with copy=False
-x -= alpha * grad
-```
-
-Users are responsible for ensuring that the underlying payload remains unchanged while it may still be used by the communication backend.
-
-The default `copy=True` is recommended when these requirements cannot be guaranteed. Using `copy=False` may reduce copying overhead, but does not necessarily improve overall communication performance.
-
-### Graceful Shutdown
-
-The Rust-backed `Network` supports graceful shutdown to reduce the risk of losing pending messages when nodes finish at different times.
-
-By default, `close()` attempts to drain outstanding outgoing DATA messages and locally queued acknowledgments before stopping the communication backend.
-
-```python
-network.close(timeout=5.0)
-```
-
-The timeout limits the drain operation. If the drain cannot complete within the specified time, an exception may be raised, but the network backend is still closed.
-
-To stop immediately without draining pending messages, use:
-
-```python
-network.close(timeout=0)
-```
-
-Graceful shutdown is intended for normal termination. It does not guarantee message delivery in the event of a process crash, permanent connection failure, or other unrecoverable communication errors.
-
-## Laplacian Consensus Example
+## Quick Start
 
 For a connected undirected graph, a standard Laplacian consensus iteration is
 
@@ -212,7 +77,9 @@ $$
 x(k+1) = x(k) - \alpha Lx(k),
 $$
 
-where $L$ is the graph Laplacian and $\alpha>0$ is a suitable step size. Each node only communicates with its neighbors. Under the usual step-size conditions, the node states converge to the average of their initial values.
+where $L$ is the graph Laplacian and $\alpha>0$ is a suitable step size. Under the usual step-size conditions, the node states converge to the average of their initial values.
+
+Each node runs independently and communicates only with its neighbors, without a central communication server.
 
 Run the following code in a separate process or machine for **each** node, changing `node_id` and its corresponding `neighbors` dictionary:
 
@@ -245,19 +112,142 @@ finally:
 print(f"Node {node_id} final state: {x}")
 ```
 
-For a complete single-machine example that launches all nodes as separate processes, see the `examples` directory.
+For complete examples that launch all nodes as separate processes, see the `examples` directory.
 
 ![Laplacian consensus](docs/images/consensus.png)
 
-## Lightweight Communication
+## Network Configuration
 
-`LiteNetwork` is the original Python/ZeroMQ network implementation in ConOps, previously provided under the name `Network`. It has been renamed to `LiteNetwork` following the introduction of the Rust-backed implementation.
+Each node requires its own `node_id` and a dictionary mapping neighbor IDs to edge weights.
 
-It uses Pyre for initial neighbor discovery and ZeroMQ ROUTER/DEALER sockets for direct communication. Explicit `peer_endpoints` can also be provided to bypass Pyre discovery.
+The Rust-backed `Network` supports automatic discovery and manual endpoint configuration.
 
-Unlike the Rust-backed `Network`, it does not maintain exchange identifiers, acknowledgment caches, or message replay mechanisms.
+### Automatic Discovery
 
-`LiteNetwork` retains a simpler synchronous communication design and is suitable for experiments where all nodes follow the same communication sequence and additional recovery mechanisms are unnecessary.
+By default, UDP scouting discovers neighbors through multicast SCOUT messages and unicast HELLO responses, both carrying TCP listening port information.
+
+```python
+network = Network(
+    node_id="1",
+    neighbors={"2": 0.45, "5": 0.45},
+    group_id="consensus-demo",
+)
+```
+
+The optional `group_id` separates independent discovery groups. Nodes participating in the same network should use the same group ID.
+
+### Manual Configuration
+
+When multicast discovery is unavailable, TCP endpoints can be supplied explicitly through `peer_endpoints`:
+
+```python
+peer_endpoints = {
+    "1": "tcp://node-1:5001",
+    "2": "tcp://node-2:5002",
+    "5": "tcp://node-5:5005",
+}
+
+network = Network(
+    node_id="1",
+    neighbors={"2": 0.45, "5": 0.45},
+    peer_endpoints=peer_endpoints,
+)
+```
+
+The mapping must contain the local node and all its configured neighbors. The hostnames in this example must resolve to reachable machines or containers.
+
+### Selecting a Network Interface
+
+On machines with multiple network interfaces, use `interface` to specify the interface for UDP discovery and TCP communication:
+
+```python
+network = Network(
+    node_id="1",
+    neighbors={"2": 0.45, "5": 0.45},
+    interface="wlan1",
+)
+```
+
+The specified interface must have exactly one IPv4 address. This option applies to both automatic discovery and manually configured TCP connections.
+
+For cross-platform compatibility, interface selection uses the assigned IPv4 address rather than direct physical device binding. The actual network path remains subject to the operating system's routing configuration.
+
+When `interface` is omitted, network interface selection follows the operating system's defaults.
+
+## Communication Semantics
+
+The following sections describe the behavior of the Rust-backed `Network`.
+
+### Exchange Ordering
+
+`Network` provides four main communication operations:
+
+- `exchange()` — exchange the same state with all neighbors.
+- `neighborwise_exchange()` — exchange distinct states with individual neighbors.
+- `laplacian()` — compute the local graph Laplacian operation.
+- `weighted_mix()` — compute the weighted combination of local and neighboring states.
+
+Exchange IDs are assigned automatically. No explicit `key` argument is required or supported.
+
+Each successful communication operation advances the internal exchange ID. Participating neighbors must invoke matching communication operations in the same logical order.
+
+If an exchange fails, the exchange session is invalidated. Close and restart the network before beginning a new session.
+
+### Copy Behavior
+
+All four communication operations support an optional `copy` parameter.
+
+By default, `copy=True` creates a snapshot of the outgoing payload for transmission and potential retransmission.
+
+Setting `copy=False` avoids this additional payload copy and may reduce memory overhead:
+
+```python
+network.exchange(x, copy=False)
+network.laplacian(x, copy=False)
+```
+
+With `copy=False`, the underlying payload must remain unchanged while the communication backend may still use it, potentially even after the exchange returns.
+
+Out-of-place updates are generally compatible with this requirement:
+
+```python
+x = x - alpha * grad
+```
+
+In-place updates, modifications through shared views, and reuse of buffers by custom transforms may be unsafe.
+
+```python
+# Potentially unsafe with copy=False
+x -= alpha * grad
+```
+
+Use the default `copy=True` when payload immutability cannot be guaranteed. Avoiding copies does not necessarily improve overall communication performance.
+
+### Graceful Shutdown
+
+By default, `close()` attempts to drain unacknowledged outgoing DATA messages and locally queued acknowledgments before stopping the communication backend.
+
+```python
+network.close(timeout=5.0)
+```
+
+If the drain cannot complete within the specified timeout, an exception may be raised, but the backend is still closed.
+
+To stop immediately without draining pending messages:
+
+```python
+network.close(timeout=0)
+```
+
+Graceful shutdown reduces the risk of losing pending messages during normal termination but does not guarantee delivery in the event of process crashes, permanent connection failures, or other unrecoverable communication errors.
+
+## LiteNetwork
+
+`LiteNetwork` is the original Python/ZeroMQ implementation of ConOps, previously provided under the name `Network`.
+
+It uses Pyre for neighbor discovery and ZeroMQ ROUTER/DEALER sockets for direct communication. Explicit `peer_endpoints` can also be provided to bypass Pyre discovery.
+
+Unlike the Rust-backed `Network`, initialization is performed during construction:
 
 ```python
 from conops import LiteNetwork
@@ -272,12 +262,8 @@ finally:
     network.close()
 ```
 
-### Legacy Behavior and Limitations
+`LiteNetwork` does not provide explicit exchange IDs, application-level acknowledgments, or message replay mechanisms.
 
-`LiteNetwork` preserves the original ZeroMQ-based implementation for backward compatibility and reproducibility of previously published research.
+Outgoing payloads use `copy=False`. ZeroMQ may continue accessing the underlying buffers after an exchange returns, so in-place modifications and buffer reuse may be unsafe.
 
-Outgoing payloads use `copy=False`, which is generally compatible with out-of-place updates in iterative optimization algorithms. However, ZeroMQ may still access the underlying buffers after an exchange returns. In-place modifications or buffer reuse may therefore affect data in transit.
-
-Unlike the Rust-backed `Network`, `LiteNetwork` does not provide application-level acknowledgments or message replay, and its shutdown procedure cannot guarantee message delivery.
-
-The Rust-backed `Network` is recommended for new applications requiring stronger reliability guarantees, while `LiteNetwork` remains available for lightweight experiments and reproduction of earlier results.
+The Rust-backed `Network` is recommended for new applications requiring stronger communication reliability. `LiteNetwork` remains available for lightweight experiments and reproduction of earlier research results.

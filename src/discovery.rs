@@ -14,7 +14,7 @@ use tokio::{
 // Private discovery protocol, independent of ConOps's TCP handshake.
 const MULTICAST_IP: Ipv4Addr = Ipv4Addr::new(239, 255, 42, 99);
 const MULTICAST_PORT: u16 = 47222;
-const SCOUT_INTERVAL: Duration = Duration::from_secs(2);
+const SCOUT_INTERVAL: Duration = Duration::from_secs(1);
 const MAGIC: &[u8] = b"CNOP";
 const VERSION: u8 = 1;
 const HEADER_LEN: usize = 18;
@@ -157,7 +157,7 @@ impl Discovery {
             kind: MessageKind::Scout,
             group_id,
             node_id,
-            tcp_port: 0,
+            tcp_port: port,
             instance_id,
         })?;
         let hello_packet = encode_message(&Message {
@@ -183,6 +183,30 @@ impl Discovery {
         })
     }
 
+    fn discover_peer(
+        &mut self,
+        message: &Message<'_>,
+        sender: SocketAddr,
+    ) -> Option<DiscoveredPeer> {
+        if message.tcp_port == 0 {
+            return None;
+        }
+
+        let endpoint = SocketAddr::new(sender.ip(), message.tcp_port);
+        let identity = (message.instance_id, endpoint);
+
+        if self.known.get(message.node_id) == Some(&identity) {
+            return None;
+        }
+
+        self.known.insert(message.node_id.to_owned(), identity);
+
+        Some(DiscoveredPeer {
+            node_id: message.node_id.to_owned(),
+            addresses: vec![endpoint],
+        })
+    }
+
     /// Wait for a previously unknown or changed peer address.
     pub async fn next(&mut self) -> Option<DiscoveredPeer> {
         let mut multicast_buf = [0u8; 1024];
@@ -205,17 +229,24 @@ impl Discovery {
                             return None;
                         }
                     };
+
                     let Some(message) = decode_message(&multicast_buf[..len]) else {
                         continue;
                     };
+
                     if message.kind != MessageKind::Scout
                         || message.group_id != self.group_id.as_str()
                         || message.node_id == self.node_id.as_str()
                     {
                         continue;
                     }
+
                     if let Err(err) = self.unicast.send_to(&self.hello_packet, sender).await {
                         log::warn!("Scouting HELLO send failed: {err}");
+                    }
+
+                    if let Some(peer) = self.discover_peer(&message, sender) {
+                        return Some(peer);
                     }
                 }
 
@@ -227,9 +258,11 @@ impl Discovery {
                             return None;
                         }
                     };
+
                     let Some(message) = decode_message(&unicast_buf[..len]) else {
                         continue;
                     };
+
                     if message.kind != MessageKind::Hello
                         || message.group_id != self.group_id.as_str()
                         || message.node_id == self.node_id.as_str()
@@ -237,17 +270,9 @@ impl Discovery {
                         continue;
                     }
 
-                    let endpoint = SocketAddr::new(sender.ip(), message.tcp_port);
-                    let identity = (message.instance_id, endpoint);
-                    if self.known.get(message.node_id) == Some(&identity) {
-                        continue;
+                    if let Some(peer) = self.discover_peer(&message, sender) {
+                        return Some(peer);
                     }
-                    self.known.insert(message.node_id.to_owned(), identity);
-
-                    return Some(DiscoveredPeer {
-                        node_id: message.node_id.to_owned(),
-                        addresses: vec![endpoint],
-                    });
                 }
             }
         }
