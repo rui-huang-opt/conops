@@ -39,7 +39,6 @@ const EVENT_QUEUE_SIZE: usize = 64;
 // Drain only already-ready events, without delaying the first message.
 const EVENT_BATCH_LIMIT: usize = 16;
 
-const EARLY_MAX_MESSAGES: usize = 128;
 const DEFAULT_MAX_EARLY_BYTES: usize = 128 * 1024 * 1024;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -924,13 +923,15 @@ async fn run_network(
         }
     };
 
-    let actual_port = match listener.local_addr() {
-        Ok(addr) => addr.port(),
+    let local_addr = match listener.local_addr() {
+        Ok(addr) => addr,
         Err(err) => {
             let _ = ready_tx.send(Err(err.to_string()));
             return;
         }
     };
+
+    let actual_port = local_addr.port();
 
     // UDP scouting is used only for automatic discovery.
     let mut discovery = if neighbors.is_some() && peer_endpoints.is_none() {
@@ -945,18 +946,13 @@ async fn run_network(
         None
     };
 
-    info!(
-        "[{node_id}] Listening on {}",
-        listener
-            .local_addr()
-            .expect("listener address already checked")
-    );
+    info!("[{node_id}] Listening on {local_addr}");
 
     let _ = ready_tx.send(Ok(()));
 
-    let (established_tx, mut established_rx) = async_mpsc::unbounded_channel::<ConnectEvent>();
+    let (connect_event_tx, mut connect_event_rx) = async_mpsc::unbounded_channel::<ConnectEvent>();
 
-    let (event_tx, mut event_rx) = async_mpsc::channel::<PeerEvent>(EVENT_QUEUE_SIZE);
+    let (peer_event_tx, mut peer_event_rx) = async_mpsc::channel::<PeerEvent>(EVENT_QUEUE_SIZE);
 
     let mut peers = PeerConnections::new(neighbors.as_ref());
     let mut recycled_slots = Vec::<Option<Bytes>>::new();
@@ -981,7 +977,7 @@ async fn run_network(
     let mut quiescing = false;
     let mut drained = false;
 
-    let mut early = EarlyMessages::new(EARLY_MAX_MESSAGES, config.max_early_bytes);
+    let mut early = EarlyMessages::new(config.max_early_bytes);
 
     early.reserve_peers(peers.ids.len());
 
@@ -995,11 +991,7 @@ async fn run_network(
 
             _ = async {
                 match drain_deadline {
-                    Some(deadline) => {
-                        tokio::time::sleep_until(
-                            tokio::time::Instant::from_std(deadline)
-                        ).await;
-                    }
+                    Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
                     None => future::pending::<()>().await,
                 }
             } => {
@@ -1010,7 +1002,7 @@ async fn run_network(
                 match accepted {
                     Ok((stream, _)) => {
                         let my_id = node_id.clone();
-                        let events = established_tx.clone();
+                        let connect_event_tx = connect_event_tx.clone();
 
                         tokio::spawn(async move {
                             match timeout(
@@ -1018,7 +1010,7 @@ async fn run_network(
                                 handshake(stream, &my_id),
                             ).await {
                                 Ok(Ok((peer_id, stream))) => {
-                                    let _ = events.send(
+                                    let _ = connect_event_tx.send(
                                         ConnectEvent::Established(
                                             Established {
                                                 peer_id,
@@ -1086,7 +1078,7 @@ async fn run_network(
                                 &node_id,
                                 peer_id,
                                 vec![address],
-                                established_tx.clone(),
+                                connect_event_tx.clone(),
                                 Some(reply),
                                 interface,
                             );
@@ -1317,8 +1309,8 @@ async fn run_network(
                 }
             }
 
-            established = established_rx.recv() => {
-                match established {
+            connect_event = connect_event_rx.recv() => {
+                match connect_event {
                     Some(ConnectEvent::Established(established)) => {
                         let peer_id = established.peer_id.clone();
 
@@ -1342,7 +1334,7 @@ async fn run_network(
                             &mut peers,
                             &mut next_session,
                             config.max_message_size,
-                            &event_tx,
+                            &peer_event_tx,
                             established,
                         ).is_some() {
                             early.reserve_peers(peers.ids.len());
@@ -1408,7 +1400,7 @@ async fn run_network(
                                     &node_id,
                                     peer_id,
                                     candidates,
-                                    established_tx.clone(),
+                                    connect_event_tx.clone(),
                                     None,
                                     interface,
                                 );
@@ -1436,7 +1428,7 @@ async fn run_network(
                             &node_id,
                             peer_id.clone(),
                             candidates.clone(),
-                            established_tx.clone(),
+                            connect_event_tx.clone(),
                             None,
                             interface,
                         );
@@ -1444,15 +1436,15 @@ async fn run_network(
                 }
             }
 
-            event = event_rx.recv() => {
-                let Some(event) = event else {
+            peer_event = peer_event_rx.recv() => {
+                let Some(peer_event) = peer_event else {
                     break 'network Some(
                         "Peer event channel stopped".into()
                     );
                 };
 
                 if let Err(reason) = handle_peer_event(
-                    event,
+                    peer_event,
                     &mut peers,
                     &mut early,
                     &mut pending,
@@ -1465,12 +1457,12 @@ async fn run_network(
 
                 // Batch only events that are already available.
                 for _ in 1..EVENT_BATCH_LIMIT {
-                    let Ok(event) = event_rx.try_recv() else {
+                    let Ok(peer_event) = peer_event_rx.try_recv() else {
                         break;
                     };
 
                     if let Err(reason) = handle_peer_event(
-                        event,
+                        peer_event,
                         &mut peers,
                         &mut early,
                         &mut pending,
@@ -2590,7 +2582,7 @@ mod tests {
                 },
             );
         }
-        let mut early = EarlyMessages::new(EARLY_MAX_MESSAGES, DEFAULT_MAX_EARLY_BYTES);
+        let mut early = EarlyMessages::new(DEFAULT_MAX_EARLY_BYTES);
         early.reserve_peers(2);
         let mut slots = Vec::new();
         let mut next_id = 0;
