@@ -173,8 +173,8 @@ def test_rust_close_waits_for_finish() -> None:
             with conn:
                 conn.settimeout(TIMEOUT)
 
-                assert recv_frame(conn) == b"HELLO3 1"
-                send_frame(conn, b"HELLO3 2")
+                assert recv_frame(conn) == b"HELLO4 0 1"
+                send_frame(conn, b"HELLO4 0 2")
 
                 # DATA: type | exchange ID | metadata length |
                 #       metadata | payload.

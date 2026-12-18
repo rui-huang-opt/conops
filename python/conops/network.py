@@ -42,7 +42,7 @@ class Network:
         Unique identifier for this node within the group.
 
     neighbors : Mapping[str, float]
-        Fixed neighbor IDs and their associated weights.
+        Initial neighbor IDs and their associated weights.
 
     group_id : str, optional
         Group identifier for UDP discovery. Defaults to ``"default"``.
@@ -75,6 +75,10 @@ class Network:
         Maximum future-exchange DATA buffered in total in bytes.
         Defaults to 128 MiB.
 
+    epoch : int, optional
+        Initial topology version. Defaults to 0. All neighboring nodes must
+        use the same epoch; a new node may start directly in a later epoch.
+
     Notes
     -----
     ``max_early_bytes`` must be at least ``max_message_size``.
@@ -82,9 +86,9 @@ class Network:
     Exchange IDs are generated internally by Rust. Neighboring nodes must
     perform compatible exchanges in the same logical order.
 
-    Initial connection attempts are retried automatically in automatic
-    discovery and static endpoint modes. The peer set is fixed once
-    communication begins.
+    Connection attempts are retried while configuring a topology. The peer
+    set remains fixed during each epoch. A coordinated call to
+    ``reconfigure()`` can install a new topology between exchanges.
 
     The network follows a fail-fast design. Established connection failures
     and failed submitted exchanges invalidate the current session. No
@@ -104,6 +108,7 @@ class Network:
         interface: str | None = None,
         max_message_size: int = 64 * 1024 * 1024,
         max_early_bytes: int = 128 * 1024 * 1024,
+        epoch: int = 0,
     ) -> None:
         self._node_id = node_id
         self._neighbors = dict(neighbors)
@@ -111,7 +116,14 @@ class Network:
 
         peer_endpoints_ = None
         if peer_endpoints is not None:
-            port, peer_endpoints_ = self._resolve_peer_endpoints(peer_endpoints, port)
+            port, peer_endpoints_ = self._resolve_peer_endpoints(
+                peer_endpoints,
+                port,
+                self._neighbors,
+            )
+
+        self._port = port
+        self._static_endpoints = peer_endpoints is not None
 
         self._core = CoreNetwork(
             node_id,
@@ -122,6 +134,7 @@ class Network:
             interface=interface,
             max_message_size=max_message_size,
             max_early_bytes=max_early_bytes,
+            epoch=epoch,
         )
 
     @property
@@ -135,6 +148,11 @@ class Network:
     @property
     def degree(self) -> int:
         return len(self._neighbors)
+
+    @property
+    def epoch(self) -> int:
+        """The current topology version."""
+        return self._core.epoch
 
     def start(self) -> None:
         self._core.start()
@@ -150,6 +168,56 @@ class Network:
     def peers(self) -> list[str]:
         """Return currently connected peer IDs."""
         return self._core.peers()
+
+    def reconfigure(
+        self,
+        neighbors: Mapping[str, float],
+        *,
+        epoch: int,
+        peer_endpoints: Mapping[str, str] | None = None,
+        timeout: float | None = None,
+    ) -> None:
+        """
+        Replace the current topology and wait for new neighbors.
+
+        All connections are rebuilt and exchange IDs reset to zero.
+        The local port and discovery mode remain unchanged.
+
+        Participants must coordinate reconfiguration at an exchange boundary
+        using the same increasing epoch. Departing nodes may close gracefully,
+        and joining nodes may start with the new epoch.
+
+        In static mode, provide the updated endpoint mapping with the same
+        local port. In automatic discovery mode, omit peer_endpoints.
+
+        Do not overlap reconfiguration with other network operations.
+        The timeout covers both graceful disconnection and new connections.
+        If reconfiguration fails after submission, close the network before
+        attempting recovery.
+        """
+        if (peer_endpoints is not None) != self._static_endpoints:
+            raise ValueError(
+                "reconfigure must preserve discovery mode; "
+                "static mode requires peer_endpoints"
+            )
+
+        new_neighbors = dict(neighbors)
+        addresses = None
+        if peer_endpoints is not None:
+            _, addresses = self._resolve_peer_endpoints(
+                peer_endpoints,
+                self._port,
+                new_neighbors,
+            )
+
+        self._core.reconfigure(
+            list(new_neighbors),
+            epoch=epoch,
+            peer_endpoints=addresses,
+            timeout=timeout,
+        )
+
+        self._neighbors = new_neighbors
 
     def close(self, timeout: float = 5.0) -> None:
         """
@@ -176,8 +244,9 @@ class Network:
         self,
         peer_endpoints: Mapping[str, str],
         port: int,
+        neighbors: Mapping[str, float],
     ) -> tuple[int, dict[str, str]]:
-        expected = set(self._neighbors) | {self._node_id}
+        expected = set(neighbors) | {self._node_id}
         provided = set(peer_endpoints)
 
         if provided != expected:
@@ -197,7 +266,7 @@ class Network:
         if port not in (0, local_port):
             raise ValueError(f"Port mismatch: {port} != {local_port}")
 
-        addresses = {peer_id: parsed[peer_id][0] for peer_id in self._neighbors}
+        addresses = {peer_id: parsed[peer_id][0] for peer_id in neighbors}
 
         return local_port, addresses
 

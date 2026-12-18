@@ -158,6 +158,14 @@ enum Command {
         deadline: Instant,
         reply: Reply,
     },
+    Reconfigure {
+        topology: Box<TopologyUpdate>,
+        deadline: Option<Instant>,
+        reply: Reply,
+    },
+    CancelReconfigure {
+        epoch: u64,
+    },
 }
 
 // Owned frames keep the existing copy=True / broadcast representation.
@@ -293,6 +301,7 @@ async fn connect_tcp(address: &str, interface: Option<Ipv4Addr>) -> io::Result<T
 // Connection setup is shared by explicit and discovered connections.
 fn start_connect(
     my_id: &str,
+    epoch: u64,
     peer_id: String,
     addresses: Vec<String>,
     events: async_mpsc::UnboundedSender<ConnectEvent>,
@@ -307,7 +316,7 @@ fn start_connect(
         for address in addresses {
             let attempt = timeout(CONNECT_TIMEOUT, async {
                 let stream = connect_tcp(&address, interface).await?;
-                handshake(stream, &my_id).await
+                handshake(stream, &my_id, epoch).await
             })
             .await;
 
@@ -360,13 +369,14 @@ fn start_connect(
 
 fn start_handshake(
     my_id: &str,
+    epoch: u64,
     stream: TcpStream,
     events: async_mpsc::UnboundedSender<ConnectEvent>,
 ) {
     let my_id = my_id.to_owned();
 
     tokio::spawn(async move {
-        match timeout(HANDSHAKE_TIMEOUT, handshake(stream, &my_id)).await {
+        match timeout(HANDSHAKE_TIMEOUT, handshake(stream, &my_id, epoch)).await {
             Ok(Ok((peer_id, stream))) => {
                 let _ = events.send(ConnectEvent::Established(Established {
                     peer_id,
@@ -514,15 +524,41 @@ impl ExchangeContext {
     }
 }
 
-/// Terminal operation for graceful session shutdown.
+struct TopologyUpdate {
+    epoch: u64,
+    neighbors: HashSet<String>,
+    peer_endpoints: Option<HashMap<String, String>>,
+}
+
+enum DrainPurpose {
+    Shutdown,
+    Reconfigure(Box<TopologyUpdate>),
+}
+
 struct DrainRequest {
-    deadline: Instant,
+    deadline: Option<Instant>,
     reply: Reply,
     next_id: u64,
+    purpose: DrainPurpose,
+}
+
+impl DrainRequest {
+    fn timeout_reason(&self) -> String {
+        match &self.purpose {
+            DrainPurpose::Shutdown => "Drain timed out".into(),
+            DrainPurpose::Reconfigure(_) => "Reconfiguration timed out".into(),
+        }
+    }
+}
+
+/// Reply when every neighbor of the new topology has completed HELLO.
+struct ConfigureRequest {
+    deadline: Option<Instant>,
+    reply: Reply,
 }
 
 enum NetworkPhase {
-    Configuring,
+    Configuring(Option<ConfigureRequest>),
     Exchanging,
     Draining(DrainRequest),
     Drained,
@@ -591,19 +627,33 @@ impl ConnectionSetup {
     }
 }
 
-async fn handshake(mut stream: TcpStream, my_id: &str) -> io::Result<(String, TcpStream)> {
+async fn handshake(
+    mut stream: TcpStream,
+    my_id: &str,
+    epoch: u64,
+) -> io::Result<(String, TcpStream)> {
     stream.set_nodelay(true)?;
-    // The DATA/ACK frame layout changed: reject peers speaking the old protocol.
-    let hello = format!("HELLO3 {my_id}");
+    let hello = format!("HELLO4 {epoch} {my_id}");
     send_message(&mut stream, hello.as_bytes(), HELLO_MAX_SIZE).await?;
 
     let buffer = recv_message(&mut stream, HELLO_MAX_SIZE).await?;
     let text = std::str::from_utf8(&buffer)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid UTF-8 in HELLO"))?;
-    let peer_id = text
-        .strip_prefix("HELLO3 ")
-        .filter(|id| !id.is_empty() && !id.contains(char::is_whitespace))
+    let (remote_epoch, peer_id) = text
+        .strip_prefix("HELLO4 ")
+        .and_then(|hello| hello.split_once(' '))
+        .filter(|(_, id)| !id.is_empty() && !id.contains(char::is_whitespace))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid HELLO"))?;
+    let remote_epoch = remote_epoch
+        .parse::<u64>()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Invalid HELLO epoch"))?;
+
+    if remote_epoch != epoch {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("HELLO epoch mismatch: expected {epoch}, got {remote_epoch}"),
+        ));
+    }
 
     if peer_id == my_id {
         return Err(io::Error::new(
@@ -1064,11 +1114,21 @@ fn handle_peer_event(
 
 type SessionFailure = Arc<Mutex<Option<String>>>;
 
+async fn wait_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => {
+            tokio::time::sleep_until(deadline.into()).await;
+        }
+        None => future::pending::<()>().await,
+    }
+}
+
 async fn run_network(
     node_id: String,
     port: u16,
-    neighbors: Option<HashSet<String>>,
+    mut neighbors: Option<HashSet<String>>,
     group_id: String,
+    mut epoch: u64,
     peer_endpoints: Option<HashMap<String, String>>,
     interface: Option<Ipv4Addr>,
     config: NetworkConfig,
@@ -1116,15 +1176,15 @@ async fn run_network(
 
     let mut setup = ConnectionSetup::new(discovery, peer_endpoints);
 
-    let (peer_event_tx, mut peer_event_rx) = async_mpsc::channel::<PeerEvent>(EVENT_QUEUE_SIZE);
+    let (mut peer_event_tx, mut peer_event_rx) = async_mpsc::channel::<PeerEvent>(EVENT_QUEUE_SIZE);
 
     let mut peers = PeerConnections::new(neighbors.as_ref());
     let mut exchange = ExchangeContext::new(config.max_early_bytes, peers.ids.len());
-    let mut phase = NetworkPhase::Configuring;
+    let mut phase = NetworkPhase::Configuring(None);
 
     let terminal_error = 'network: loop {
         let event = match &phase {
-            NetworkPhase::Configuring => tokio::select! {
+            NetworkPhase::Configuring(request) => tokio::select! {
                 _ = &mut stop_rx => break 'network None,
                 command = command_rx.recv() => NetworkEvent::Command(command),
                 peer_event = peer_event_rx.recv() => NetworkEvent::Peer(peer_event),
@@ -1137,6 +1197,9 @@ async fn run_network(
                     }
                 } => NetworkEvent::Discovered(discovered_peer),
                 _ = setup.retry.tick(), if !setup.addresses.is_empty() => NetworkEvent::Retry,
+                _ = wait_deadline(request.as_ref().and_then(|request| request.deadline)) => {
+                        break 'network Some("Reconfiguration timed out".into());
+                    }
             },
 
             NetworkPhase::Exchanging => tokio::select! {
@@ -1149,9 +1212,9 @@ async fn run_network(
                 _ = &mut stop_rx => break 'network None,
                 command = command_rx.recv() => NetworkEvent::Command(command),
                 peer_event = peer_event_rx.recv() => NetworkEvent::Peer(peer_event),
-                _ = tokio::time::sleep_until(request.deadline.into()) => {
-                    break 'network Some("Drain timed out".into());
-                }
+                _ = wait_deadline(request.deadline) => {
+                        break 'network Some(request.timeout_reason());
+                    }
             },
 
             NetworkPhase::Drained => tokio::select! {
@@ -1163,7 +1226,7 @@ async fn run_network(
         match event {
             NetworkEvent::Accepted(accepted) => match accepted {
                 Ok((stream, _)) => {
-                    start_handshake(&node_id, stream, setup.event_tx.clone());
+                    start_handshake(&node_id, epoch, stream, setup.event_tx.clone());
                 }
 
                 Err(err) => {
@@ -1178,7 +1241,7 @@ async fn run_network(
                         address,
                         reply,
                     }) => {
-                        if !matches!(phase, NetworkPhase::Configuring) {
+                        if !matches!(phase, NetworkPhase::Configuring(None)) {
                             let _ = reply.send(Err("Peer set is frozen".into()));
                             continue;
                         }
@@ -1201,6 +1264,7 @@ async fn run_network(
 
                             start_connect(
                                 &node_id,
+                                epoch,
                                 peer_id,
                                 vec![address],
                                 setup.event_tx.clone(),
@@ -1227,9 +1291,16 @@ async fn run_network(
                         data,
                         reply,
                     }) => {
-                        if matches!(phase, NetworkPhase::Draining(_) | NetworkPhase::Drained) {
-                            let _ = reply.send(Err("Network is shutting down".into()));
-                            continue;
+                        match &phase {
+                            NetworkPhase::Exchanging | NetworkPhase::Configuring(None) => {}
+                            NetworkPhase::Configuring(Some(_)) => {
+                                let _ = reply.send(Err("Network is reconfiguring".into()));
+                                continue;
+                            }
+                            NetworkPhase::Draining(_) | NetworkPhase::Drained => {
+                                let _ = reply.send(Err("Network is shutting down".into()));
+                                continue;
+                            }
                         }
 
                         let result = prepare_exchange(
@@ -1244,7 +1315,7 @@ async fn run_network(
                         match result {
                             Ok(batch) => {
                                 // The peer set cannot change after exchange starts.
-                                if matches!(phase, NetworkPhase::Configuring) {
+                                if matches!(phase, NetworkPhase::Configuring(None)) {
                                     setup.freeze();
                                     phase = NetworkPhase::Exchanging;
                                 }
@@ -1283,6 +1354,11 @@ async fn run_network(
                             continue;
                         }
 
+                        if matches!(phase, NetworkPhase::Configuring(Some(_))) {
+                            let _ = reply.send(Err("Network is reconfiguring".into()));
+                            continue;
+                        }
+
                         if exchange.pending.is_some() {
                             let _ = reply
                                 .send(Err("Cannot drain while an exchange is in progress".into()));
@@ -1308,14 +1384,15 @@ async fn run_network(
 
                         match result {
                             Ok(()) => {
-                                if matches!(phase, NetworkPhase::Configuring) {
+                                if matches!(phase, NetworkPhase::Configuring(None)) {
                                     setup.freeze();
                                 }
 
                                 phase = NetworkPhase::Draining(DrainRequest {
-                                    deadline,
+                                    deadline: Some(deadline),
                                     reply,
                                     next_id: exchange.next_id,
+                                    purpose: DrainPurpose::Shutdown,
                                 });
                             }
 
@@ -1324,6 +1401,55 @@ async fn run_network(
                                 break 'network Some(reason);
                             }
                         }
+                    }
+
+                    Some(Command::Reconfigure {
+                        topology,
+                        deadline,
+                        reply,
+                    }) => {
+                        // A planned topology change requires a healthy, idle old topology.
+                        let result = if topology.epoch <= epoch {
+                            Err("New epoch must be greater than the current epoch".into())
+                        } else if !matches!(
+                            phase,
+                            NetworkPhase::Configuring(None) | NetworkPhase::Exchanging
+                        ) {
+                            Err("Network is not ready for reconfiguration".into())
+                        } else if exchange.pending.is_some() {
+                            Err("Cannot reconfigure during an exchange".into())
+                        } else if !neighbors
+                            .as_ref()
+                            .is_some_and(|expected| expected.len() == peers.live.len())
+                        {
+                            Err("All old neighbors must be connected before reconfiguration".into())
+                        } else if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                            Err("Reconfiguration timed out".into())
+                        } else {
+                            queue_finish(&peers, exchange.next_id)
+                        };
+
+                        if let Err(reason) = result {
+                            let _ = reply.send(Err(reason.clone()));
+                            break 'network Some(reason);
+                        }
+
+                        if matches!(phase, NetworkPhase::Configuring(None)) {
+                            setup.freeze();
+                        }
+
+                        phase = NetworkPhase::Draining(DrainRequest {
+                            deadline,
+                            reply,
+                            next_id: exchange.next_id,
+                            purpose: DrainPurpose::Reconfigure(topology),
+                        });
+                    }
+
+                    Some(Command::CancelReconfigure { epoch }) => {
+                        break 'network Some(format!(
+                            "Reconfiguration to epoch {epoch} cancelled after timeout or interruption"
+                        ));
                     }
 
                     None => {
@@ -1351,6 +1477,25 @@ async fn run_network(
                     .is_some()
                     {
                         exchange.early.reserve_peers(peers.ids.len());
+
+                        // Readiness can change only when a new peer is registered.
+                        if let NetworkPhase::Configuring(Some(request)) = &phase {
+                            if request
+                                .deadline
+                                .is_some_and(|deadline| Instant::now() >= deadline)
+                            {
+                                break 'network Some("Reconfiguration timed out".into());
+                            }
+
+                            if peers.live.len() == peers.ids.len() {
+                                if request.reply.send(Ok(())).is_err() {
+                                    break 'network Some(
+                                        "Reconfiguration caller stopped waiting".into(),
+                                    );
+                                }
+                                phase = NetworkPhase::Configuring(None);
+                            }
+                        }
                     }
                 }
 
@@ -1394,6 +1539,7 @@ async fn run_network(
                         {
                             start_connect(
                                 &node_id,
+                                epoch,
                                 peer_id,
                                 candidates,
                                 setup.event_tx.clone(),
@@ -1417,6 +1563,7 @@ async fn run_network(
                     {
                         start_connect(
                             &node_id,
+                            epoch,
                             peer_id.clone(),
                             candidates.clone(),
                             setup.event_tx.clone(),
@@ -1455,13 +1602,85 @@ async fn run_network(
         }
 
         if let NetworkPhase::Draining(request) = &phase {
-            if Instant::now() >= request.deadline {
-                break 'network Some("Drain timed out".into());
+            if request
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                break 'network Some(request.timeout_reason());
             }
 
             if drain_complete(request, &peers) {
-                let _ = request.reply.send(Ok(()));
-                phase = NetworkPhase::Drained;
+                let NetworkPhase::Draining(request) =
+                    std::mem::replace(&mut phase, NetworkPhase::Drained)
+                else {
+                    unreachable!("checked draining phase");
+                };
+
+                match request.purpose {
+                    DrainPurpose::Shutdown => {
+                        let _ = request.reply.send(Ok(()));
+                    }
+
+                    DrainPurpose::Reconfigure(topology) => {
+                        let TopologyUpdate {
+                            epoch: new_epoch,
+                            neighbors: new_neighbors,
+                            peer_endpoints,
+                        } = *topology;
+
+                        // Each reader/writer has finished its old TCP stream.
+                        // New channels isolate late events from the old peer indices.
+                        for (_, peer) in peers.live.drain() {
+                            peer.reader.abort();
+                            peer.writer.abort();
+                        }
+
+                        let discovery = if peer_endpoints.is_none() {
+                            match Discovery::new(&node_id, actual_port, &group_id, interface) {
+                                Ok(discovery) => Some(discovery),
+                                Err(err) => {
+                                    let reason = format!("Cannot restart UDP scouting: {err}");
+                                    let _ = request.reply.send(Err(reason.clone()));
+                                    break 'network Some(reason);
+                                }
+                            }
+                        } else {
+                            None
+                        };
+
+                        epoch = new_epoch;
+                        neighbors = Some(new_neighbors);
+                        setup = ConnectionSetup::new(discovery, peer_endpoints);
+                        (peer_event_tx, peer_event_rx) =
+                            async_mpsc::channel::<PeerEvent>(EVENT_QUEUE_SIZE);
+                        peers = PeerConnections::new(neighbors.as_ref());
+                        exchange = ExchangeContext::new(config.max_early_bytes, peers.ids.len());
+
+                        // Zero-neighbor nodes complete immediately, without waiting
+                        // for an event which might never arrive.
+                        if peers.ids.is_empty() {
+                            if request
+                                .deadline
+                                .is_some_and(|deadline| Instant::now() >= deadline)
+                            {
+                                let reason = "Reconfiguration timed out".to_owned();
+                                let _ = request.reply.send(Err(reason.clone()));
+                                break 'network Some(reason);
+                            }
+                            if request.reply.send(Ok(())).is_err() {
+                                break 'network Some(
+                                    "Reconfiguration caller stopped waiting".into(),
+                                );
+                            }
+                            phase = NetworkPhase::Configuring(None);
+                        } else {
+                            phase = NetworkPhase::Configuring(Some(ConfigureRequest {
+                                deadline: request.deadline,
+                                reply: request.reply,
+                            }));
+                        }
+                    }
+                }
             }
         }
     };
@@ -1478,8 +1697,14 @@ async fn run_network(
         let _ = active.reply.send(Err(reason.clone()));
     }
 
-    if let NetworkPhase::Draining(request) = phase {
-        let _ = request.reply.send(Err(reason.clone()));
+    match phase {
+        NetworkPhase::Draining(request) => {
+            let _ = request.reply.send(Err(reason.clone()));
+        }
+        NetworkPhase::Configuring(Some(request)) => {
+            let _ = request.reply.send(Err(reason.clone()));
+        }
+        _ => {}
     }
 
     for (_, peer) in peers.live.drain() {
@@ -1514,6 +1739,7 @@ struct NetworkWorker {
 pub struct CoreNetwork {
     node_id: String,
     port: u16,
+    epoch: u64,
     neighbors: Option<HashSet<String>>,
     group_id: String,
     peer_endpoints: Option<HashMap<String, String>>,
@@ -1525,6 +1751,34 @@ pub struct CoreNetwork {
 }
 
 impl CoreNetwork {
+    fn validate_neighbors(node_id: &str, ids: Vec<String>) -> PyResult<HashSet<String>> {
+        let mut expected = HashSet::new();
+        for id in ids {
+            if id.is_empty() || id.contains(char::is_whitespace) || id == node_id {
+                return Err(PyValueError::new_err("Invalid neighbor ID"));
+            }
+            if !expected.insert(id) {
+                return Err(PyValueError::new_err("Duplicate neighbor ID"));
+            }
+        }
+        Ok(expected)
+    }
+
+    fn validate_peer_endpoints(
+        neighbors: &HashSet<String>,
+        endpoints: &HashMap<String, String>,
+    ) -> PyResult<()> {
+        if endpoints.len() != neighbors.len()
+            || endpoints.keys().any(|id| !neighbors.contains(id))
+            || endpoints.values().any(String::is_empty)
+        {
+            return Err(PyValueError::new_err(
+                "peer_endpoints must contain exactly the configured neighbors with nonempty addresses",
+            ));
+        }
+        Ok(())
+    }
+
     /// Retrieve a terminal error published by the network worker.
     fn failure_reason(&self) -> Option<String> {
         self.failure.lock().expect("failure mutex poisoned").clone()
@@ -1738,6 +1992,7 @@ impl CoreNetwork {
         interface=None,
         max_message_size=DEFAULT_MAX_MESSAGE_SIZE,
         max_early_bytes=DEFAULT_MAX_EARLY_BYTES,
+        epoch=0,
     ))]
     pub fn new(
         node_id: String,
@@ -1748,6 +2003,7 @@ impl CoreNetwork {
         interface: Option<String>,
         max_message_size: usize,
         max_early_bytes: usize,
+        epoch: u64,
     ) -> PyResult<Self> {
         if node_id.is_empty() || node_id.contains(char::is_whitespace) {
             return Err(PyValueError::new_err(
@@ -1758,32 +2014,14 @@ impl CoreNetwork {
             return Err(PyValueError::new_err("group_id must not be empty"));
         }
         let neighbors = neighbors
-            .map(|ids| -> PyResult<HashSet<String>> {
-                let mut expected = HashSet::new();
-                for id in ids {
-                    if id.is_empty() || id.contains(char::is_whitespace) || id == node_id {
-                        return Err(PyValueError::new_err("Invalid neighbor ID"));
-                    }
-                    if !expected.insert(id) {
-                        return Err(PyValueError::new_err("Duplicate neighbor ID"));
-                    }
-                }
-                Ok(expected)
-            })
+            .map(|ids| Self::validate_neighbors(&node_id, ids))
             .transpose()?;
 
         if let Some(endpoints) = peer_endpoints.as_ref() {
             let expected = neighbors.as_ref().ok_or_else(|| {
                 PyValueError::new_err("peer_endpoints requires configured neighbors")
             })?;
-            if endpoints.len() != expected.len()
-                || endpoints.keys().any(|id| !expected.contains(id))
-                || endpoints.values().any(String::is_empty)
-            {
-                return Err(PyValueError::new_err(
-                    "peer_endpoints must contain exactly the configured neighbors with nonempty addresses",
-                ));
-            }
+            Self::validate_peer_endpoints(expected, endpoints)?;
         }
 
         let interface = interface
@@ -1821,6 +2059,7 @@ impl CoreNetwork {
         Ok(Self {
             node_id,
             port,
+            epoch,
             neighbors,
             group_id: group_id.to_owned(),
             peer_endpoints,
@@ -1849,6 +2088,7 @@ impl CoreNetwork {
         let port = self.port;
         let neighbors = self.neighbors.clone();
         let group_id = self.group_id.clone();
+        let epoch = self.epoch;
         let peer_endpoints = self.peer_endpoints.clone();
         let interface = self.interface;
         let config = self.config;
@@ -1865,6 +2105,7 @@ impl CoreNetwork {
                     port,
                     neighbors,
                     group_id,
+                    epoch,
                     peer_endpoints,
                     interface,
                     config,
@@ -1972,6 +2213,152 @@ impl CoreNetwork {
             }
 
             py.detach(|| thread::sleep(Duration::from_millis(50)));
+        }
+    }
+
+    #[getter]
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Finish a healthy old topology and wait for the new one to connect.
+    /// The caller coordinates all affected nodes at an exchange boundary.
+    #[pyo3(signature = (neighbors, *, epoch, peer_endpoints=None, timeout=None))]
+    pub fn reconfigure(
+        &mut self,
+        py: Python<'_>,
+        neighbors: Vec<String>,
+        epoch: u64,
+        peer_endpoints: Option<HashMap<String, String>>,
+        timeout: Option<f64>,
+    ) -> PyResult<()> {
+        if epoch <= self.epoch {
+            return Err(PyValueError::new_err(
+                "New epoch must be greater than the current epoch",
+            ));
+        }
+
+        if self.neighbors.is_none() {
+            return Err(PyValueError::new_err(
+                "reconfigure requires configured neighbors",
+            ));
+        }
+
+        let neighbors = Self::validate_neighbors(&self.node_id, neighbors)?;
+
+        // Keep the listener and discovery mode fixed in this API.
+        if peer_endpoints.is_some() != self.peer_endpoints.is_some() {
+            return Err(PyValueError::new_err(
+                "reconfigure must preserve discovery mode; static mode requires new peer_endpoints",
+            ));
+        }
+        if let Some(endpoints) = &peer_endpoints {
+            Self::validate_peer_endpoints(&neighbors, endpoints)?;
+        }
+
+        let deadline = match timeout {
+            Some(seconds) => {
+                if !seconds.is_finite() || seconds <= 0.0 {
+                    return Err(PyValueError::new_err("timeout must be finite and positive"));
+                }
+
+                let duration = Duration::try_from_secs_f64(seconds)
+                    .map_err(|_| PyValueError::new_err("timeout is too large"))?;
+
+                Some(
+                    Instant::now()
+                        .checked_add(duration)
+                        .ok_or_else(|| PyValueError::new_err("timeout is too large"))?,
+                )
+            }
+
+            None => None,
+        };
+
+        // PyO3's exclusive mutable borrow prevents overlap with exchange/drain.
+        if self
+            .exchange_session
+            .get_mut()
+            .map_err(|_| PyRuntimeError::new_err("Exchange mutex poisoned"))?
+            .state
+            != ExchangeState::Active
+        {
+            return Err(PyRuntimeError::new_err(
+                "Exchange session is not active; close and restart the network",
+            ));
+        }
+
+        let commands = self.command_sender()?;
+        let (reply, mut result_rx) = mpsc::channel();
+        commands
+            .send(Command::Reconfigure {
+                topology: Box::new(TopologyUpdate {
+                    epoch,
+                    neighbors: neighbors.clone(),
+                    peer_endpoints: peer_endpoints.clone(),
+                }),
+                deadline,
+                reply,
+            })
+            .map_err(|_| self.worker_error("Network worker has stopped"))?;
+
+        let result = (|| -> PyResult<()> {
+            loop {
+                py.check_signals()?;
+
+                let wait = match deadline {
+                    Some(deadline) => deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(100)),
+                    None => Duration::from_millis(100),
+                };
+
+                let rx = &mut result_rx;
+
+                match py.detach(move || rx.recv_timeout(wait)) {
+                    Ok(Ok(())) => return Ok(()),
+
+                    Ok(Err(reason)) if reason == "Reconfiguration timed out" => {
+                        return Err(PyTimeoutError::new_err(reason));
+                    }
+
+                    Ok(Err(reason)) => {
+                        return Err(PyRuntimeError::new_err(reason));
+                    }
+
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err(
+                            self.worker_error("Network worker stopped during reconfiguration")
+                        );
+                    }
+
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                            return Err(PyTimeoutError::new_err("Reconfiguration timed out"));
+                        }
+                    }
+                }
+            }
+        })();
+
+        match result {
+            Ok(()) => {
+                self.epoch = epoch;
+                self.neighbors = Some(neighbors);
+                self.peer_endpoints = peer_endpoints;
+                self.exchange_session = Mutex::new(ExchangeSession::default());
+                Ok(())
+            }
+            Err(err) => {
+                self.exchange_session
+                    .get_mut()
+                    .expect("exchange mutex already checked")
+                    .state = ExchangeState::Failed;
+                if let Some(worker) = &self.worker {
+                    let _ = worker.commands.send(Command::CancelReconfigure { epoch });
+                }
+                Err(err)
+            }
         }
     }
 
@@ -2217,6 +2604,7 @@ mod tests {
             None,
             DEFAULT_MAX_MESSAGE_SIZE,
             DEFAULT_MAX_EARLY_BYTES,
+            0,
         )
         .unwrap()
     }
@@ -2414,6 +2802,7 @@ mod tests {
                 port,
                 Some(expected),
                 "test".into(),
+                0,
                 Some(endpoints),
                 None,
                 config(),
@@ -2521,7 +2910,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let (remote_id, stream) = timeout(TEST_TIMEOUT, handshake(stream, id))
+            let (remote_id, stream) = timeout(TEST_TIMEOUT, handshake(stream, id, 0))
                 .await
                 .unwrap()
                 .unwrap();

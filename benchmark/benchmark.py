@@ -41,11 +41,11 @@ def measure_rust(
     x = npr.uniform(-100.0, 100.0, n_state)
     y = npr.uniform(-100.0, 100.0, n_state)
 
-    for k in range(n_warmup):
+    for _ in range(n_warmup):
         network.exchange(x, copy=copy)
 
     before = time.perf_counter()
-    for k in range(n_iter - 1):
+    for _ in range(n_iter - 1):
         x = x - 0.45 * network.laplacian(x, copy=copy)
         y = y - 0.20 * network.laplacian(y, copy=copy)
     return time.perf_counter() - before
@@ -62,11 +62,11 @@ def measure_lite(
     x = npr.uniform(-100.0, 100.0, n_state)
     y = npr.uniform(-100.0, 100.0, n_state)
 
-    for k in range(n_warmup):
+    for _ in range(n_warmup):
         network.exchange(x)
 
     before = time.perf_counter()
-    for k in range(n_iter - 1):
+    for _ in range(n_iter - 1):
         x = x - 0.45 * network.laplacian(x)
         y = y - 0.20 * network.laplacian(y)
     return time.perf_counter() - before
