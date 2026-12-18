@@ -32,13 +32,11 @@ use crate::message;
 use crate::tcp::{FrameReader, recv_message, send_message, send_message_parts};
 
 const HELLO_MAX_SIZE: usize = 1024;
-const DEFAULT_MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 const SEND_QUEUE_SIZE: usize = 32;
 const EVENT_QUEUE_SIZE: usize = 64;
-
-// Drain only already-ready events, without delaying the first message.
 const EVENT_BATCH_LIMIT: usize = 16;
 
+const DEFAULT_MAX_MESSAGE_SIZE: usize = 64 * 1024 * 1024;
 const DEFAULT_MAX_EARLY_BYTES: usize = 128 * 1024 * 1024;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -72,10 +70,6 @@ impl NetworkConfig {
         Ok(())
     }
 }
-
-type Reply = mpsc::Sender<Result<(), String>>;
-type ExchangeResult = Result<HashMap<String, Bytes>, String>;
-type ExchangeReply = mpsc::Sender<ExchangeResult>;
 
 /// A read-only Python buffer backed by a Rust Bytes allocation.
 /// Python memoryview and NumPy references keep this owner alive.
@@ -137,37 +131,6 @@ impl ReceivedBuffer {
     }
 }
 
-enum Command {
-    Connect {
-        peer_id: String,
-        address: String,
-        reply: Reply,
-    },
-    Peers {
-        reply: mpsc::Sender<Vec<String>>,
-    },
-    Exchange {
-        exchange_id: u64,
-        data: ExchangeData,
-        reply: ExchangeReply,
-    },
-    CancelExchange {
-        exchange_id: u64,
-    },
-    Drain {
-        deadline: Instant,
-        reply: Reply,
-    },
-    Reconfigure {
-        topology: Box<TopologyUpdate>,
-        deadline: Option<Instant>,
-        reply: Reply,
-    },
-    CancelReconfigure {
-        epoch: u64,
-    },
-}
-
 // Owned frames keep the existing copy=True / broadcast representation.
 // Borrowed frames keep their actual Python exporter alive through a private
 // memoryview. Clones share one owner through Arc.
@@ -180,61 +143,6 @@ enum DataFrame {
 impl From<Bytes> for DataFrame {
     fn from(frame: Bytes) -> Self {
         Self::Owned(frame)
-    }
-}
-
-/// A small owned protocol head plus an exported, immutable-by-contract payload.
-///
-/// The private memoryview owns a buffer export of the *prepared* NumPy uint8
-/// array, not merely the user's original state. It keeps temporary contiguous
-/// arrays and their base owners alive. It is never exposed to Python callers,
-/// so callers cannot release this memoryview while a writer still uses it.
-///
-/// This is an opt-in borrowing contract, NOT a lock: copy=False callers must
-/// not mutate, resize, or invalidate the exported storage (including through
-/// aliases / reused Transform buffers), even after exchange return or timeout.
-/// In this first API there is no send-completion handle: use fresh arrays for
-/// subsequent updates, or keep copy=True when reusing writable storage.
-struct BorrowedFrame {
-    head: Bytes,
-    _owner: Py<PyMemoryView>,
-    payload_ptr: *const u8,
-    payload_len: usize,
-}
-
-// SAFETY: new() requires the exporter to remain immutable and at a stable
-// address until the last Arc is dropped. _owner keeps the export alive, and
-// worker threads only read its bytes; they never call Python APIs through it.
-// Py<T> handles deferred decref when dropped on a detached worker thread.
-// Python references alone do NOT provide immutability: this relies on the
-// explicitly documented copy=False caller contract (as non-copy I/O does).
-unsafe impl Send for BorrowedFrame {}
-// SAFETY: the same ownership / immutability invariant permits concurrent reads.
-unsafe impl Sync for BorrowedFrame {}
-
-impl BorrowedFrame {
-    /// # Safety
-    /// `payload` must be the contiguous byte storage exported by `object`.
-    /// Its contents and address must not change, even via an alias, until all
-    /// queue and writer references have been released.
-    unsafe fn new(head: Bytes, object: &Bound<'_, PyAny>, payload: &[u8]) -> PyResult<Self> {
-        let owner = PyMemoryView::from(object)?.unbind();
-        Ok(Self {
-            head,
-            _owner: owner,
-            payload_ptr: payload.as_ptr(),
-            payload_len: payload.len(),
-        })
-    }
-
-    fn payload(&self) -> &[u8] {
-        if self.payload_len == 0 {
-            return &[];
-        }
-        // SAFETY: new() established the buffer/export invariants above. The
-        // returned slice is tied to &self; the writer holds its Arc across the
-        // entire async send, including partial writes and backpressure waits.
-        unsafe { std::slice::from_raw_parts(self.payload_ptr, self.payload_len) }
     }
 }
 
@@ -254,11 +162,87 @@ impl ExchangeData {
     }
 }
 
+enum Command {
+    Connect {
+        peer_id: String,
+        address: String,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
+    Peers {
+        reply: mpsc::Sender<Vec<String>>,
+    },
+    Exchange {
+        exchange_id: u64,
+        data: ExchangeData,
+        reply: mpsc::Sender<Result<HashMap<String, Bytes>, String>>,
+    },
+    CancelExchange {
+        exchange_id: u64,
+    },
+    Drain {
+        deadline: Instant,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
+    Reconfigure {
+        topology: Box<TopologyUpdate>,
+        deadline: Option<Instant>,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
+    CancelReconfigure {
+        epoch: u64,
+    },
+}
+
+/// An owned protocol header with a borrowed NumPy payload.
+///
+/// The private memoryview keeps the prepared array and its underlying
+/// storage alive. With copy=False, callers must not modify or invalidate
+/// the storage, including through aliases or reused transform buffers,
+/// while any frame reference remains alive, even after exchange returns
+/// or times out.
+struct BorrowedFrame {
+    head: Bytes,
+    _owner: Py<PyMemoryView>,
+    payload_ptr: *const u8,
+    payload_len: usize,
+}
+
+// SAFETY: The owner keeps the storage alive, and new() requires it to
+// remain immutable at a stable address. Worker threads only read its bytes,
+// and Py<T> handles deferred reference counting on detached threads.
+unsafe impl Send for BorrowedFrame {}
+unsafe impl Sync for BorrowedFrame {}
+
+impl BorrowedFrame {
+    /// # Safety
+    /// The payload must be contiguous storage exported by object and remain
+    /// immutable at a stable address until all frame references are dropped.
+    unsafe fn new(head: Bytes, object: &Bound<'_, PyAny>, payload: &[u8]) -> PyResult<Self> {
+        let owner = PyMemoryView::from(object)?.unbind();
+
+        Ok(Self {
+            head,
+            _owner: owner,
+            payload_ptr: payload.as_ptr(),
+            payload_len: payload.len(),
+        })
+    }
+
+    fn payload(&self) -> &[u8] {
+        if self.payload_len == 0 {
+            return &[];
+        }
+
+        // SAFETY: new() guarantees valid, immutable storage for the lifetime of self.
+        unsafe { std::slice::from_raw_parts(self.payload_ptr, self.payload_len) }
+    }
+}
+
 struct Established {
     peer_id: String,
     stream: TcpStream,
     outgoing: bool,
-    reply: Option<Reply>,
+    reply: Option<mpsc::Sender<Result<(), String>>>,
 }
 
 // A connection attempt always reports completion, so 'connecting' gets cleared even if TCP/HELLO fails.
@@ -268,7 +252,7 @@ enum ConnectEvent {
     Failed {
         peer_id: String,
         reason: String,
-        reply: Option<Reply>,
+        reply: Option<mpsc::Sender<Result<(), String>>>,
     },
 }
 
@@ -305,7 +289,7 @@ fn start_connect(
     peer_id: String,
     addresses: Vec<String>,
     events: async_mpsc::UnboundedSender<ConnectEvent>,
-    reply: Option<Reply>,
+    reply: Option<mpsc::Sender<Result<(), String>>>,
     interface: Option<Ipv4Addr>,
 ) {
     let my_id = my_id.to_owned();
@@ -500,7 +484,7 @@ impl PeerConnections {
 
 struct PendingExchange {
     batch: Batch,
-    reply: ExchangeReply,
+    reply: mpsc::Sender<Result<HashMap<String, Bytes>, String>>,
 }
 
 struct ExchangeContext {
@@ -537,9 +521,9 @@ enum DrainPurpose {
 
 struct DrainRequest {
     deadline: Option<Instant>,
-    reply: Reply,
     next_id: u64,
     purpose: DrainPurpose,
+    reply: mpsc::Sender<Result<(), String>>,
 }
 
 impl DrainRequest {
@@ -554,7 +538,7 @@ impl DrainRequest {
 /// Reply when every neighbor of the new topology has completed HELLO.
 struct ConfigureRequest {
     deadline: Option<Instant>,
-    reply: Reply,
+    reply: mpsc::Sender<Result<(), String>>,
 }
 
 enum NetworkPhase {
@@ -1390,9 +1374,9 @@ async fn run_network(
 
                                 phase = NetworkPhase::Draining(DrainRequest {
                                     deadline: Some(deadline),
-                                    reply,
                                     next_id: exchange.next_id,
                                     purpose: DrainPurpose::Shutdown,
+                                    reply,
                                 });
                             }
 
@@ -1440,9 +1424,9 @@ async fn run_network(
 
                         phase = NetworkPhase::Draining(DrainRequest {
                             deadline,
-                            reply,
                             next_id: exchange.next_id,
                             purpose: DrainPurpose::Reconfigure(topology),
+                            reply,
                         });
                     }
 
@@ -2841,7 +2825,11 @@ mod tests {
             .expect("test peers did not connect");
         }
 
-        fn exchange(&self, exchange_id: u64, data: ExchangeData) -> mpsc::Receiver<ExchangeResult> {
+        fn exchange(
+            &self,
+            exchange_id: u64,
+            data: ExchangeData,
+        ) -> mpsc::Receiver<Result<HashMap<String, Bytes>, String>> {
             let (reply, rx) = mpsc::channel();
             assert!(
                 self.commands
@@ -2855,7 +2843,11 @@ mod tests {
             rx
         }
 
-        fn broadcast(&self, exchange_id: u64, payload: &[u8]) -> mpsc::Receiver<ExchangeResult> {
+        fn broadcast(
+            &self,
+            exchange_id: u64,
+            payload: &[u8],
+        ) -> mpsc::Receiver<Result<HashMap<String, Bytes>, String>> {
             let frame = message::encode_state(exchange_id, b"", payload).unwrap();
             self.exchange(exchange_id, ExchangeData::Broadcast(frame.into()))
         }
