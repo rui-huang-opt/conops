@@ -23,7 +23,7 @@ use tokio::{
     net::{TcpListener, TcpSocket, TcpStream, tcp::OwnedReadHalf, tcp::OwnedWriteHalf},
     sync::{mpsc as async_mpsc, oneshot},
     task::JoinHandle,
-    time::{MissedTickBehavior, interval, timeout},
+    time::{Interval, MissedTickBehavior, interval, timeout},
 };
 
 use crate::discovery::{DiscoveredPeer, Discovery};
@@ -493,6 +493,27 @@ struct PendingExchange {
     reply: ExchangeReply,
 }
 
+struct ExchangeContext {
+    next_id: u64,
+    pending: Option<PendingExchange>,
+    recycled_slots: Vec<Option<Bytes>>,
+    early: EarlyMessages,
+}
+
+impl ExchangeContext {
+    fn new(max_early_bytes: usize, peer_count: usize) -> Self {
+        let mut early = EarlyMessages::new(max_early_bytes);
+        early.reserve_peers(peer_count);
+
+        Self {
+            next_id: 0,
+            pending: None,
+            recycled_slots: Vec::new(),
+            early,
+        }
+    }
+}
+
 /// Terminal operation for graceful session shutdown.
 struct DrainRequest {
     deadline: Instant,
@@ -516,24 +537,54 @@ enum NetworkEvent {
     Peer(Option<PeerEvent>),
 }
 
-/// Close configuration-only inputs and release any unregistered connections.
-fn freeze_connections(
-    discovery: &mut Option<Discovery>,
-    connect_event_rx: &mut async_mpsc::UnboundedReceiver<ConnectEvent>,
-) {
-    *discovery = None;
-    connect_event_rx.close();
+struct ConnectionSetup {
+    discovery: Option<Discovery>,
+    connecting: HashSet<String>,
+    addresses: HashMap<String, Vec<String>>,
+    retry: Interval,
+    event_tx: async_mpsc::UnboundedSender<ConnectEvent>,
+    event_rx: async_mpsc::UnboundedReceiver<ConnectEvent>,
+}
 
-    while let Ok(event) = connect_event_rx.try_recv() {
-        match event {
-            ConnectEvent::Established(established) => {
-                if let Some(reply) = established.reply {
-                    let _ = reply.send(Err("Peer set is frozen".into()));
+impl ConnectionSetup {
+    fn new(discovery: Option<Discovery>, peer_endpoints: Option<HashMap<String, String>>) -> Self {
+        let (event_tx, event_rx) = async_mpsc::unbounded_channel();
+
+        let addresses = peer_endpoints
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(peer_id, address)| (peer_id, vec![address]))
+            .collect();
+
+        let mut retry = interval(CONNECT_RETRY_INTERVAL);
+        retry.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+        Self {
+            discovery,
+            connecting: HashSet::new(),
+            addresses,
+            retry,
+            event_tx,
+            event_rx,
+        }
+    }
+
+    /// Close configuration-only inputs and release any unregistered connections.
+    fn freeze(&mut self) {
+        self.discovery = None;
+        self.event_rx.close();
+
+        while let Ok(event) = self.event_rx.try_recv() {
+            match event {
+                ConnectEvent::Established(established) => {
+                    if let Some(reply) = established.reply {
+                        let _ = reply.send(Err("Peer set is frozen".into()));
+                    }
                 }
-            }
-            ConnectEvent::Failed { reason, reply, .. } => {
-                if let Some(reply) = reply {
-                    let _ = reply.send(Err(reason));
+                ConnectEvent::Failed { reason, reply, .. } => {
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err(reason));
+                    }
                 }
             }
         }
@@ -738,19 +789,17 @@ fn register_peer(
 
 fn prepare_exchange(
     exchange_id: u64,
-    next_exchange_id: u64,
     data: &ExchangeData,
     neighbors: Option<&HashSet<String>>,
     connecting: &HashSet<String>,
     peers: &PeerConnections,
-    pending: &Option<PendingExchange>,
-    early: &mut EarlyMessages,
-    recycled_slots: &mut Vec<Option<Bytes>>,
+    exchange: &mut ExchangeContext,
 ) -> Result<Batch, String> {
-    if pending.is_some() {
+    if exchange.pending.is_some() {
         return Err("Another exchange is in progress".into());
     }
 
+    let next_exchange_id = exchange.next_id;
     if exchange_id != next_exchange_id {
         return Err(format!(
             "Unexpected exchange ID: expected {next_exchange_id}, got {exchange_id}"
@@ -789,10 +838,10 @@ fn prepare_exchange(
     let mut batch = Batch::new(
         exchange_id,
         peers.layout.clone(),
-        std::mem::take(recycled_slots),
+        std::mem::take(&mut exchange.recycled_slots),
     );
 
-    early.check_batch(&batch).map_err(str::to_owned)?;
+    exchange.early.check_batch(&batch).map_err(str::to_owned)?;
 
     // Reserve every outbound slot before submitting DATA.
     let mut permits = Vec::with_capacity(peers.live.len());
@@ -806,7 +855,10 @@ fn prepare_exchange(
         permits.push((index, permit));
     }
 
-    early.fill_batch(&mut batch).map_err(str::to_owned)?;
+    exchange
+        .early
+        .fill_batch(&mut batch)
+        .map_err(str::to_owned)?;
 
     for (index, permit) in permits {
         let frame = data.for_peer(&peers.ids[index]).expect("checked peers");
@@ -817,26 +869,23 @@ fn prepare_exchange(
     Ok(batch)
 }
 
-fn complete_exchange(
-    pending: &mut Option<PendingExchange>,
-    next_exchange_id: &mut u64,
-    recycled_slots: &mut Vec<Option<Bytes>>,
-) -> Result<(), String> {
-    if !pending
+fn complete_exchange(exchange: &mut ExchangeContext) -> Result<(), String> {
+    if !exchange
+        .pending
         .as_ref()
         .is_some_and(|active| active.batch.is_complete())
     {
         return Ok(());
     }
 
-    let active = pending.take().expect("checked pending exchange");
+    let active = exchange.pending.take().expect("checked pending exchange");
 
-    debug_assert_eq!(active.batch.exchange_id(), *next_exchange_id);
+    debug_assert_eq!(active.batch.exchange_id(), exchange.next_id);
 
     let (results, slots) = active.batch.take().expect("checked complete batch");
 
-    *recycled_slots = slots;
-    *next_exchange_id += 1;
+    exchange.recycled_slots = slots;
+    exchange.next_id += 1;
 
     active
         .reply
@@ -887,10 +936,7 @@ fn drain_complete(drain: &DrainRequest, peers: &PeerConnections) -> bool {
 fn handle_peer_event(
     event: PeerEvent,
     peers: &mut PeerConnections,
-    early: &mut EarlyMessages,
-    pending: &mut Option<PendingExchange>,
-    next_exchange_id: &mut u64,
-    recycled_slots: &mut Vec<Option<Bytes>>,
+    exchange: &mut ExchangeContext,
     quiescing: bool,
 ) -> Result<(), String> {
     let peer = match &event {
@@ -930,19 +976,19 @@ fn handle_peer_event(
                 .checked_add(1)
                 .ok_or_else(|| format!("Exchange ID exhausted for {peer_id}"))?;
 
-            let current = *next_exchange_id;
+            let current = exchange.next_id;
 
-            let result = match pending.as_mut() {
+            let result = match exchange.pending.as_mut() {
                 Some(active) if exchange_id == current => active.batch.insert(peer, data),
 
                 Some(active)
                     if current.checked_add(1) == Some(exchange_id)
                         && active.batch.has_received(peer) =>
                 {
-                    early.insert(exchange_id, peer, data)
+                    exchange.early.insert(exchange_id, peer, data)
                 }
 
-                None if exchange_id == current => early.insert(exchange_id, peer, data),
+                None if exchange_id == current => exchange.early.insert(exchange_id, peer, data),
 
                 _ => {
                     return Err(format!(
@@ -957,7 +1003,7 @@ fn handle_peer_event(
 
             connection.next_recv_id = next_recv_id;
 
-            complete_exchange(pending, next_exchange_id, recycled_slots)?;
+            complete_exchange(exchange)?;
         }
 
         PeerEvent::Finish { next_id, .. } => {
@@ -973,8 +1019,9 @@ fn handle_peer_event(
                 ));
             }
 
-            let expected = match pending.as_ref() {
-                Some(active) if active.batch.has_received(peer) => next_exchange_id
+            let expected = match exchange.pending.as_ref() {
+                Some(active) if active.batch.has_received(peer) => exchange
+                    .next_id
                     .checked_add(1)
                     .ok_or_else(|| "Exchange ID exhausted".to_owned())?,
 
@@ -982,11 +1029,11 @@ fn handle_peer_event(
                     return Err(format!(
                         "Peer {peer_id} finished before providing \
                          DATA for exchange {}",
-                        *next_exchange_id
+                        exchange.next_id
                     ));
                 }
 
-                None => *next_exchange_id,
+                None => exchange.next_id,
             };
 
             if next_id != expected {
@@ -1051,7 +1098,7 @@ async fn run_network(
     let actual_port = local_addr.port();
 
     // UDP scouting is used only for automatic discovery.
-    let mut discovery = if neighbors.is_some() && peer_endpoints.is_none() {
+    let discovery = if neighbors.is_some() && peer_endpoints.is_none() {
         match Discovery::new(&node_id, actual_port, &group_id, interface) {
             Ok(discovery) => Some(discovery),
             Err(err) => {
@@ -1067,31 +1114,13 @@ async fn run_network(
 
     let _ = ready_tx.send(Ok(()));
 
-    let (connect_event_tx, mut connect_event_rx) = async_mpsc::unbounded_channel::<ConnectEvent>();
+    let mut setup = ConnectionSetup::new(discovery, peer_endpoints);
 
     let (peer_event_tx, mut peer_event_rx) = async_mpsc::channel::<PeerEvent>(EVENT_QUEUE_SIZE);
 
     let mut peers = PeerConnections::new(neighbors.as_ref());
-    let mut recycled_slots = Vec::<Option<Bytes>>::new();
-    let mut connecting = HashSet::<String>::new();
-
-    // Retry initial connections using discovered or static addresses.
-    let mut addresses: HashMap<String, Vec<String>> = peer_endpoints
-        .unwrap_or_default()
-        .into_iter()
-        .map(|(peer_id, address)| (peer_id, vec![address]))
-        .collect();
-
-    let mut retry = interval(CONNECT_RETRY_INTERVAL);
-    retry.set_missed_tick_behavior(MissedTickBehavior::Skip);
-
-    let mut next_exchange_id = 0u64;
-    let mut pending: Option<PendingExchange> = None;
+    let mut exchange = ExchangeContext::new(config.max_early_bytes, peers.ids.len());
     let mut phase = NetworkPhase::Configuring;
-
-    let mut early = EarlyMessages::new(config.max_early_bytes);
-
-    early.reserve_peers(peers.ids.len());
 
     let terminal_error = 'network: loop {
         let event = match &phase {
@@ -1100,14 +1129,14 @@ async fn run_network(
                 command = command_rx.recv() => NetworkEvent::Command(command),
                 peer_event = peer_event_rx.recv() => NetworkEvent::Peer(peer_event),
                 accepted = listener.accept() => NetworkEvent::Accepted(accepted),
-                connect_event = connect_event_rx.recv() => NetworkEvent::Connect(connect_event),
+                connect_event = setup.event_rx.recv() => NetworkEvent::Connect(connect_event),
                 discovered_peer = async {
-                    match discovery.as_mut() {
+                    match setup.discovery.as_mut() {
                         Some(discovery) => discovery.next().await,
                         None => future::pending().await,
                     }
                 } => NetworkEvent::Discovered(discovered_peer),
-                _ = retry.tick(), if !addresses.is_empty() => NetworkEvent::Retry,
+                _ = setup.retry.tick(), if !setup.addresses.is_empty() => NetworkEvent::Retry,
             },
 
             NetworkPhase::Exchanging => tokio::select! {
@@ -1134,7 +1163,7 @@ async fn run_network(
         match event {
             NetworkEvent::Accepted(accepted) => match accepted {
                 Ok((stream, _)) => {
-                    start_handshake(&node_id, stream, connect_event_tx.clone());
+                    start_handshake(&node_id, stream, setup.event_tx.clone());
                 }
 
                 Err(err) => {
@@ -1160,18 +1189,21 @@ async fn run_network(
                         {
                             let _ = reply
                                 .send(Err(format!("Peer {peer_id} is not a configured neighbor")));
-                        } else if peers.contains_id(&peer_id) || !connecting.insert(peer_id.clone())
+                        } else if peers.contains_id(&peer_id)
+                            || !setup.connecting.insert(peer_id.clone())
                         {
                             let _ = reply
                                 .send(Err(format!("Already connected or connecting to {peer_id}")));
                         } else {
-                            addresses.insert(peer_id.clone(), vec![address.clone()]);
+                            setup
+                                .addresses
+                                .insert(peer_id.clone(), vec![address.clone()]);
 
                             start_connect(
                                 &node_id,
                                 peer_id,
                                 vec![address],
-                                connect_event_tx.clone(),
+                                setup.event_tx.clone(),
                                 Some(reply),
                                 interface,
                             );
@@ -1202,31 +1234,24 @@ async fn run_network(
 
                         let result = prepare_exchange(
                             exchange_id,
-                            next_exchange_id,
                             &data,
                             neighbors.as_ref(),
-                            &connecting,
+                            &setup.connecting,
                             &peers,
-                            &pending,
-                            &mut early,
-                            &mut recycled_slots,
+                            &mut exchange,
                         );
 
                         match result {
                             Ok(batch) => {
                                 // The peer set cannot change after exchange starts.
                                 if matches!(phase, NetworkPhase::Configuring) {
-                                    freeze_connections(&mut discovery, &mut connect_event_rx);
+                                    setup.freeze();
                                     phase = NetworkPhase::Exchanging;
                                 }
 
-                                pending = Some(PendingExchange { batch, reply });
+                                exchange.pending = Some(PendingExchange { batch, reply });
 
-                                if let Err(reason) = complete_exchange(
-                                    &mut pending,
-                                    &mut next_exchange_id,
-                                    &mut recycled_slots,
-                                ) {
+                                if let Err(reason) = complete_exchange(&mut exchange) {
                                     break 'network Some(reason);
                                 }
                             }
@@ -1258,7 +1283,7 @@ async fn run_network(
                             continue;
                         }
 
-                        if pending.is_some() {
+                        if exchange.pending.is_some() {
                             let _ = reply
                                 .send(Err("Cannot drain while an exchange is in progress".into()));
                             continue;
@@ -1267,7 +1292,7 @@ async fn run_network(
                         // An incomplete initial connection does not require a FINISH handshake.
                         let initializing = match &neighbors {
                             Some(expected) => peers.live.len() != expected.len(),
-                            None => !connecting.is_empty(),
+                            None => !setup.connecting.is_empty(),
                         };
 
                         if initializing {
@@ -1278,19 +1303,19 @@ async fn run_network(
                         let result = if Instant::now() >= deadline {
                             Err("Drain timed out".into())
                         } else {
-                            queue_finish(&peers, next_exchange_id)
+                            queue_finish(&peers, exchange.next_id)
                         };
 
                         match result {
                             Ok(()) => {
                                 if matches!(phase, NetworkPhase::Configuring) {
-                                    freeze_connections(&mut discovery, &mut connect_event_rx);
+                                    setup.freeze();
                                 }
 
                                 phase = NetworkPhase::Draining(DrainRequest {
                                     deadline,
                                     reply,
-                                    next_id: next_exchange_id,
+                                    next_id: exchange.next_id,
                                 });
                             }
 
@@ -1312,7 +1337,7 @@ async fn run_network(
                     let peer_id = established.peer_id.clone();
 
                     if established.outgoing {
-                        connecting.remove(&peer_id);
+                        setup.connecting.remove(&peer_id);
                     }
 
                     if register_peer(
@@ -1325,7 +1350,7 @@ async fn run_network(
                     )
                     .is_some()
                     {
-                        early.reserve_peers(peers.ids.len());
+                        exchange.early.reserve_peers(peers.ids.len());
                     }
                 }
 
@@ -1334,10 +1359,10 @@ async fn run_network(
                     reason,
                     reply,
                 }) => {
-                    connecting.remove(&peer_id);
+                    setup.connecting.remove(&peer_id);
 
                     if reply.is_some() && neighbors.is_none() {
-                        addresses.remove(&peer_id);
+                        setup.addresses.remove(&peer_id);
                     }
 
                     if let Some(reply) = reply {
@@ -1361,17 +1386,17 @@ async fn run_network(
                             .map(|addr| addr.to_string())
                             .collect::<Vec<_>>();
 
-                        addresses.insert(peer_id.clone(), candidates.clone());
+                        setup.addresses.insert(peer_id.clone(), candidates.clone());
 
                         if node_id.as_str() < peer_id.as_str()
                             && !peers.contains_id(&peer_id)
-                            && connecting.insert(peer_id.clone())
+                            && setup.connecting.insert(peer_id.clone())
                         {
                             start_connect(
                                 &node_id,
                                 peer_id,
                                 candidates,
-                                connect_event_tx.clone(),
+                                setup.event_tx.clone(),
                                 None,
                                 interface,
                             );
@@ -1385,16 +1410,16 @@ async fn run_network(
             },
 
             NetworkEvent::Retry => {
-                for (peer_id, candidates) in &addresses {
+                for (peer_id, candidates) in &setup.addresses {
                     if node_id.as_str() < peer_id.as_str()
                         && !peers.contains_id(peer_id)
-                        && connecting.insert(peer_id.clone())
+                        && setup.connecting.insert(peer_id.clone())
                     {
                         start_connect(
                             &node_id,
                             peer_id.clone(),
                             candidates.clone(),
-                            connect_event_tx.clone(),
+                            setup.event_tx.clone(),
                             None,
                             interface,
                         );
@@ -1408,15 +1433,9 @@ async fn run_network(
                     break 'network Some("Peer event channel stopped".into());
                 };
 
-                if let Err(reason) = handle_peer_event(
-                    peer_event,
-                    &mut peers,
-                    &mut early,
-                    &mut pending,
-                    &mut next_exchange_id,
-                    &mut recycled_slots,
-                    quiescing,
-                ) {
+                if let Err(reason) =
+                    handle_peer_event(peer_event, &mut peers, &mut exchange, quiescing)
+                {
                     break 'network Some(reason);
                 }
 
@@ -1426,15 +1445,9 @@ async fn run_network(
                         break;
                     };
 
-                    if let Err(reason) = handle_peer_event(
-                        peer_event,
-                        &mut peers,
-                        &mut early,
-                        &mut pending,
-                        &mut next_exchange_id,
-                        &mut recycled_slots,
-                        quiescing,
-                    ) {
+                    if let Err(reason) =
+                        handle_peer_event(peer_event, &mut peers, &mut exchange, quiescing)
+                    {
                         break 'network Some(reason);
                     }
                 }
@@ -1461,7 +1474,7 @@ async fn run_network(
 
     let reason = terminal_error.unwrap_or_else(|| "Network stopped".into());
 
-    if let Some(active) = pending.take() {
+    if let Some(active) = exchange.pending.take() {
         let _ = active.reply.send(Err(reason.clone()));
     }
 
@@ -2649,12 +2662,9 @@ mod tests {
                 },
             );
         }
-        let mut early = EarlyMessages::new(DEFAULT_MAX_EARLY_BYTES);
-        early.reserve_peers(2);
-        let mut slots = Vec::new();
-        let mut next_id = 0;
+        let mut exchange = ExchangeContext::new(DEFAULT_MAX_EARLY_BYTES, peers.ids.len());
         let (reply, rx) = mpsc::channel();
-        let mut pending = Some(PendingExchange {
+        exchange.pending = Some(PendingExchange {
             batch: Batch::new(0, peers.layout.clone(), Vec::new()),
             reply,
         });
@@ -2666,10 +2676,7 @@ mod tests {
                 data: Bytes::from_static(b"B"),
             },
             &mut peers,
-            &mut early,
-            &mut pending,
-            &mut next_id,
-            &mut slots,
+            &mut exchange,
             false,
         )
         .unwrap();
@@ -2679,15 +2686,12 @@ mod tests {
                 next_id: 1,
             },
             &mut peers,
-            &mut early,
-            &mut pending,
-            &mut next_id,
-            &mut slots,
+            &mut exchange,
             false,
         )
         .unwrap();
-        assert!(pending.is_some());
-        assert_eq!(next_id, 0);
+        assert!(exchange.pending.is_some());
+        assert_eq!(exchange.next_id, 0);
         handle_peer_event(
             PeerEvent::Data {
                 peer: 1,
@@ -2695,15 +2699,12 @@ mod tests {
                 data: Bytes::from_static(b"C"),
             },
             &mut peers,
-            &mut early,
-            &mut pending,
-            &mut next_id,
-            &mut slots,
+            &mut exchange,
             false,
         )
         .unwrap();
-        assert!(pending.is_none());
-        assert_eq!(next_id, 1);
+        assert!(exchange.pending.is_none());
+        assert_eq!(exchange.next_id, 1);
         let received = reply_value(rx).await.unwrap();
         assert_eq!(received["B"].as_ref(), b"B");
         assert_eq!(received["C"].as_ref(), b"C");
