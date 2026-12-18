@@ -7,9 +7,9 @@ No process barrier is used.
 
 Examples
 --------
-python benchmark.py --n_state 5 --n_iter 10000
-python benchmark.py --n_state 2000000 --n_iter 100 --no-copy
-python benchmark.py --n_state 2000000 --n_iter 100 --copy
+python benchmark_exchange.py --n-state 5 --n-iter 10000
+python benchmark_exchange.py --n-state 2000000 --n-iter 100 --no-copy
+python benchmark_exchange.py --n-state 2000000 --n-iter 100 --copy
 """
 
 import argparse
@@ -41,11 +41,11 @@ def measure_rust(
     x = npr.uniform(-100.0, 100.0, n_state)
     y = npr.uniform(-100.0, 100.0, n_state)
 
-    for k in range(n_warmup):
+    for _ in range(n_warmup):
         network.exchange(x, copy=copy)
 
     before = time.perf_counter()
-    for k in range(n_iter - 1):
+    for _ in range(n_iter - 1):
         x = x - 0.45 * network.laplacian(x, copy=copy)
         y = y - 0.20 * network.laplacian(y, copy=copy)
     return time.perf_counter() - before
@@ -62,11 +62,11 @@ def measure_lite(
     x = npr.uniform(-100.0, 100.0, n_state)
     y = npr.uniform(-100.0, 100.0, n_state)
 
-    for k in range(n_warmup):
+    for _ in range(n_warmup):
         network.exchange(x)
 
     before = time.perf_counter()
-    for k in range(n_iter - 1):
+    for _ in range(n_iter - 1):
         x = x - 0.45 * network.laplacian(x)
         y = y - 0.20 * network.laplacian(y)
     return time.perf_counter() - before
@@ -190,9 +190,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Persistent five-node localhost exchange benchmark"
     )
-    parser.add_argument("--n_iter", type=int, default=1000)
-    parser.add_argument("--n_state", type=int, default=5)
-    parser.add_argument("--n_warmup", type=int, default=5)
+    parser.add_argument("--n-iter", type=int, default=1000)
+    parser.add_argument("--n-state", type=int, default=5)
+    parser.add_argument("--n-warmup", type=int, default=5)
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--group_id", default=None)
     parser.add_argument(

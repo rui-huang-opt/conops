@@ -8,8 +8,8 @@ install Ray on both machines and configure a Ray cluster before execution.
 
 Run on the head node:
 
-    python benchmark/ray_lan_benchmark.py
-    python benchmark/ray_lan_benchmark.py --static
+    python benchmark/benchmark_lan.py
+    python benchmark/benchmark_lan.py --static
 """
 
 import os

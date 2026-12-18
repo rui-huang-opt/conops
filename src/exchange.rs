@@ -130,24 +130,20 @@ struct EarlyEntry {
     payload: Bytes,
 }
 
-/// One future DATA per peer, as in the original sequential-exchange contract.
-/// Storage is indexed by stable peer index, not nested key/String hash maps.
+/// At most one early DATA frame per peer, indexed by stable peer index.
+/// The byte budget applies across all occupied slots.
 #[derive(Debug)]
 pub struct EarlyMessages {
     entries: Vec<Option<EarlyEntry>>,
-    count: usize,
     bytes: usize,
-    max_messages: usize,
     max_bytes: usize,
 }
 
 impl EarlyMessages {
-    pub fn new(max_messages: usize, max_bytes: usize) -> Self {
+    pub fn new(max_bytes: usize) -> Self {
         Self {
             entries: Vec::new(),
-            count: 0,
             bytes: 0,
-            max_messages,
             max_bytes,
         }
     }
@@ -169,15 +165,12 @@ impl EarlyMessages {
             return Err("Peer already has an early exchange message");
         }
 
-        if self.count >= self.max_messages
-            || payload.len() > self.max_bytes.saturating_sub(self.bytes)
-        {
+        if payload.len() > self.max_bytes.saturating_sub(self.bytes) {
             return Err("Early message buffer full");
         }
 
         self.reserve_peers(peer + 1);
 
-        self.count += 1;
         self.bytes += payload.len();
 
         self.entries[peer] = Some(EarlyEntry {
@@ -216,7 +209,6 @@ impl EarlyMessages {
 
         for (peer, slot) in self.entries.iter_mut().enumerate() {
             if let Some(entry) = slot.take() {
-                self.count -= 1;
                 self.bytes -= entry.payload.len();
 
                 batch
@@ -288,8 +280,8 @@ mod tests {
     }
 
     #[test]
-    fn early_message_limits_and_duplicates() {
-        let mut e = EarlyMessages::new(2, 5);
+    fn early_message_byte_limit_and_duplicates() {
+        let mut e = EarlyMessages::new(5);
 
         assert_eq!(e.insert(0, 2, Bytes::from_static(b"123")), Ok(()));
 
@@ -302,29 +294,51 @@ mod tests {
         // Byte budget exceeded.
         assert!(e.insert(0, 7, Bytes::from_static(b"456")).is_err());
 
-        assert_eq!(e.insert(0, 7, Bytes::from_static(b"4")), Ok(()));
-
-        // Message count budget exceeded.
-        assert!(e.insert(0, 8, Bytes::new()).is_err());
-
-        assert_eq!((e.count, e.bytes), (2, 4));
+        // An exact fit must succeed after the rejected insertions.
+        assert_eq!(e.insert(0, 7, Bytes::from_static(b"45")), Ok(()));
+        assert_eq!(e.bytes, 5);
 
         let mut b = Batch::new(0, layout(), Vec::new());
 
         e.fill_batch(&mut b).unwrap();
 
         assert!(b.is_complete());
-        assert_eq!((e.count, e.bytes), (0, 0));
+        assert_eq!(e.bytes, 0);
+        assert!(e.entries.iter().all(Option::is_none));
 
         let (r, _) = b.take().unwrap();
 
         assert_eq!(&r["B"][..], b"123");
-        assert_eq!(&r["C"][..], b"4");
+        assert_eq!(&r["C"][..], b"45");
+    }
+
+    #[test]
+    fn early_messages_accept_more_than_128_distinct_peers() {
+        let peers = 129;
+        let mut early = EarlyMessages::new(1024);
+        early.reserve_peers(peers);
+
+        for peer in 0..peers {
+            early.insert(0, peer, Bytes::from_static(b"x")).unwrap();
+        }
+
+        assert_eq!(early.bytes, peers);
+        assert!(early.entries.iter().all(Option::is_some));
+
+        let layout = Arc::new(PeerLayout::new(
+            (0..peers).map(|peer| (peer, peer.to_string())).collect(),
+        ));
+        let mut batch = Batch::new(0, layout, Vec::new());
+        early.fill_batch(&mut batch).unwrap();
+
+        assert!(batch.is_complete());
+        assert_eq!(early.bytes, 0);
+        assert!(early.entries.iter().all(Option::is_none));
     }
 
     #[test]
     fn early_message_exchange_id_must_match_batch() {
-        let mut e = EarlyMessages::new(8, 1024);
+        let mut e = EarlyMessages::new(1024);
 
         e.insert(1, 2, Bytes::from_static(b"a")).unwrap();
 
@@ -333,7 +347,8 @@ mod tests {
         assert!(e.check_batch(&b).is_err());
         assert!(e.fill_batch(&mut b).is_err());
 
-        assert_eq!((e.count, e.bytes), (1, 1));
+        assert_eq!(e.bytes, 1);
+        assert!(e.entries[2].is_some());
         assert!(!b.has_received(2));
 
         let mut b = Batch::new(1, layout(), Vec::new());
@@ -342,12 +357,13 @@ mod tests {
 
         assert!(b.has_received(2));
         assert!(!b.is_complete());
-        assert_eq!((e.count, e.bytes), (0, 0));
+        assert_eq!(e.bytes, 0);
+        assert!(e.entries.iter().all(Option::is_none));
     }
 
     #[test]
     fn early_message_must_not_duplicate_received_data() {
-        let mut e = EarlyMessages::new(8, 1024);
+        let mut e = EarlyMessages::new(1024);
 
         e.insert(0, 2, Bytes::from_static(b"early")).unwrap();
 
@@ -358,7 +374,8 @@ mod tests {
         assert!(e.check_batch(&b).is_err());
         assert!(e.fill_batch(&mut b).is_err());
 
-        assert_eq!((e.count, e.bytes), (1, 5));
+        assert_eq!(e.bytes, 5);
+        assert!(e.entries[2].is_some());
 
         b.insert(7, Bytes::from_static(b"other")).unwrap();
 

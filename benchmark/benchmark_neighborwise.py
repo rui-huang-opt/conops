@@ -7,9 +7,9 @@ No process barrier is used.
 
 Examples
 --------
-python benchmark_neighborwise.py --n_state 5 --n_iter 10000
-python benchmark_neighborwise.py --n_state 2000000 --no-copy
-python benchmark_neighborwise.py --n_state 2000000 --copy
+python benchmark_neighborwise.py --n-state 5 --n-iter 10000
+python benchmark_neighborwise.py --n-state 2000000 --no-copy
+python benchmark_neighborwise.py --n-state 2000000 --copy
 """
 
 import argparse
@@ -80,11 +80,12 @@ def measure_rust(
         )
         check_received(received, state_map, node_id, n_state, offset)
 
-    for k in range(n_warmup):
+    for _ in range(n_warmup):
         network.neighborwise_exchange(x_map, timeout=EXCHANGE_TIMEOUT, copy=copy)
+        network.neighborwise_exchange(y_map, timeout=EXCHANGE_TIMEOUT, copy=copy)
 
     before = time.perf_counter()
-    for k in range(n_iter - 1):
+    for _ in range(n_iter - 1):
         network.neighborwise_exchange(x_map, timeout=EXCHANGE_TIMEOUT, copy=copy)
 
         network.neighborwise_exchange(y_map, timeout=EXCHANGE_TIMEOUT, copy=copy)
@@ -102,18 +103,16 @@ def measure_lite(
 ) -> float:
     x_map, y_map = make_state_maps(node_id, list(network.neighbors), n_state)
 
-    for state_map, key, offset in (
-        (x_map, f"check-{repeat}-x", 0),
-        (y_map, f"check-{repeat}-y", 10000),
-    ):
+    for state_map, offset in ((x_map, 0), (y_map, 10000)):
         received = network.neighborwise_exchange(state_map)
         check_received(received, state_map, node_id, n_state, offset)
 
-    for k in range(n_warmup):
+    for _ in range(n_warmup):
         network.neighborwise_exchange(x_map)
+        network.neighborwise_exchange(y_map)
 
     before = time.perf_counter()
-    for k in range(n_iter - 1):
+    for _ in range(n_iter - 1):
         network.neighborwise_exchange(x_map)
         network.neighborwise_exchange(y_map)
     return time.perf_counter() - before
@@ -239,9 +238,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Persistent five-node localhost neighborwise benchmark"
     )
-    parser.add_argument("--n_iter", type=int, default=1000)
-    parser.add_argument("--n_state", type=int, default=5)
-    parser.add_argument("--n_warmup", type=int, default=5)
+    parser.add_argument("--n-iter", type=int, default=1000)
+    parser.add_argument("--n-state", type=int, default=5)
+    parser.add_argument("--n-warmup", type=int, default=5)
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--group_id", default=None)
     parser.add_argument(

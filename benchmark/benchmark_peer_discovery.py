@@ -2,9 +2,9 @@
 Compare startup and exchange timing in ConOps Network and LiteNetwork.
 
 Examples:
-    python benchmarks/peer_discovery_benchmark.py --case ring
-    python benchmarks/peer_discovery_benchmark.py --case delayed
-    python benchmarks/peer_discovery_benchmark.py --case delayed --backend network
+    python benchmarks/benchmark_peer_discovery.py --case ring
+    python benchmarks/benchmark_peer_discovery.py --case delayed
+    python benchmarks/benchmark_peer_discovery.py --case delayed --backend network
 """
 
 from __future__ import annotations

@@ -6,7 +6,7 @@
 
 它提供两种通信实现：
 
-- **`Network`** — 基于 Rust 和 TCP 的实现，支持邻居发现、自动分配交换 ID、快速失败（fail-fast）通信机制及优雅关闭。
+- **`Network`** — 基于 Rust 和 TCP 的实现，支持邻居发现、动态拓扑切换、自动分配交换 ID、快速失败（fail-fast）通信机制及优雅关闭。
 - **`LiteNetwork`** — 原有的 Python/ZeroMQ 实现，用于轻量级实验、兼容旧代码及复现早期研究结果。
 
 两种实现都提供相近的接口，可用于交换 NumPy 数组和执行常见的一致性操作。
@@ -63,7 +63,7 @@ edges = [("1", "2"), ("2", "3"), ("3", "4"), ("4", "5"), ("5", "1")]
 
 graph = Graph(nodes, edges)
 
-# Each node only needs its own neighbors and edge weights.
+# 每个节点只需要知道自己的邻居及相应的边权重。
 print(graph["1"])
 ```
 
@@ -101,10 +101,10 @@ print(f"Node {node_id} initial state: {x}")
 
 try:
     network.start()
-    network.wait_connected(timeout=30)
+    network.wait_connected()
 
     for k in range(50):
-        x = x - alpha * network.laplacian(x, timeout=30)
+        x = x - alpha * network.laplacian(x)
 
 finally:
     network.close()
@@ -127,11 +127,7 @@ print(f"Node {node_id} final state: {x}")
 默认情况下，UDP Scouting 通过组播 SCOUT 消息和单播 HELLO 响应发现邻居，两种消息均携带 TCP 监听端口信息。
 
 ```python
-network = Network(
-    node_id="1",
-    neighbors={"2": 0.45, "5": 0.45},
-    group_id="consensus-demo",
-)
+network = Network(node_id="1", neighbors={"2": 0.45, "5": 0.45})
 ```
 
 可选参数 `group_id` 用于隔离不同的发现组。参与同一网络的节点应使用相同的组 ID。
@@ -154,7 +150,7 @@ network = Network(
 )
 ```
 
-该字典必须包含当前节点及其所有已配置邻居的端点。示例中的主机名必须能够解析到可访问的机器或容器。
+该字典必须且只能包含当前节点及其所有已配置邻居的端点。示例中的主机名必须能够解析到可访问的机器或容器。
 
 ### 指定网络接口
 
@@ -189,11 +185,43 @@ network = Network(
 
 交换 ID 由系统自动分配，无需也不支持显式传入 `key`。
 
-每次完成数据交换后，内部交换 ID 都会递增。参与通信的邻居必须按照相同的逻辑顺序执行相互兼容的交换操作。
+在每个拓扑 epoch 内，交换 ID 从零开始，每次完成数据交换后递增。参与通信的邻居必须使用相同的 epoch，并按照相同的逻辑顺序执行相互兼容的交换操作。
+
+### 动态拓扑
+
+在每个 epoch 内，邻居集合保持固定，但可以在两次交换之间通过 `reconfigure()` 更新拓扑。例如，在节点 1 运行期间，将邻居 5 替换为邻居 3：
+
+```python
+network.reconfigure(
+    neighbors={"2": 0.45, "3": 0.45},
+    epoch=1,
+    timeout=30,
+)
+```
+
+初始 epoch 默认为 `0`，也可以在构造 `Network` 时指定。当前 epoch 可通过 `network.epoch` 获取。每次切换拓扑时，必须显式指定一个大于当前值的 epoch。
+
+在拓扑切换过程中：
+
+- 保留共同邻居的 TCP 连接。
+- 优雅关闭被移除邻居的连接。
+- 建立与新增邻居的连接。
+- 更新邻居字典（包括边权重），并将交换 ID 重置为零。
+- 本地 TCP 监听端口和邻居发现模式保持不变。
+
+自动发现模式下，无需提供 `peer_endpoints`。手动配置模式下，必须提供更新后的端点字典，其中仅包含当前节点及其新的邻居。本地监听端口以及保留邻居的地址必须保持不变。
+
+拓扑切换要求当前网络正常运行、所有旧邻居已经连接，且没有正在进行的数据交换。应用程序必须在共同的逻辑交换边界协调继续参与通信的节点，并使用相同的目标 epoch。退出的节点可以优雅关闭，新加入的节点可以使用新的 epoch 构造网络。
+
+`reconfigure()` 在当前节点的所有新邻居连接后返回，而不是全局同步屏障。不要在同一网络上并发执行拓扑切换与其他网络操作。如果应用程序需要确认所有节点均已就绪后再继续计算，应由应用程序另行协调。
+
+可选参数 `timeout` 覆盖整个拓扑切换过程，包括旧拓扑的握手和新连接的建立。默认值为 `None`，表示无限等待。如果拓扑切换在提交后失败，当前会话将失效，需要关闭网络并协调恢复后才能继续通信。
+
+有关实现细节，请参考[架构文档](docs/architecture.md)。
 
 ### 故障处理
 
-初始连接建立失败后会自动重试。连接建立后，通信采用快速失败（fail-fast）机制。
+在拓扑配置阶段，连接建立失败后会自动重试。连接建立后，通信采用快速失败（fail-fast）机制。
 
 已建立连接发生故障、协议错误或已提交的交换失败，都会使当前会话失效。通信后端不提供透明重连或消息重放机制。
 
@@ -233,7 +261,7 @@ x = x - alpha * grad
 原地更新、通过共享视图修改数据，以及自定义 Transform 重用缓冲区，都可能是不安全的。
 
 ```python
-# Potentially unsafe with copy=False
+# copy=False 时可能不安全
 x -= alpha * grad
 ```
 
@@ -261,10 +289,6 @@ network.close(timeout=0)
 
 该方式可用于主动中止当前会话，或在应用程序发生异常后清理通信资源。
 
-### 协议兼容性
-
-当前 TCP 通信协议与早期基于 ACK 的 `Network` 版本不兼容。所有参与通信的节点必须使用协议兼容的 ConOps 版本。
-
 ## LiteNetwork
 
 `LiteNetwork` 是 ConOps 原有的 Python/ZeroMQ 实现，之前以 `Network` 的名称提供。
@@ -286,7 +310,7 @@ finally:
     network.close()
 ```
 
-`LiteNetwork` 不提供交换 ID 跟踪、应用层 ACK、消息重放或 FINISH 握手机制。
+`LiteNetwork` 不提供动态拓扑切换、交换 ID 跟踪、应用层 ACK、消息重放或 FINISH 握手机制。
 
 外发数据使用 `copy=False`。ZeroMQ 仍可能在交换函数返回后访问底层缓冲区，因此原地修改或缓冲区重用可能是不安全的。
 
