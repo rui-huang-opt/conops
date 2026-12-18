@@ -70,9 +70,7 @@ def consensus(
         for k in range(n_iter - 1):
             if k > 0 and k % SWITCH_INTERVAL == 0:
                 epoch = k // SWITCH_INTERVAL
-
                 neighbors = neighbors_a if epoch % 2 == 0 else neighbors_b
-
                 network.reconfigure(neighbors=neighbors, epoch=epoch, timeout=30)
 
                 print(
@@ -100,10 +98,7 @@ def main() -> None:
 
         node_states = [task.result() for task in tasks]
 
-    initial_average = np.mean(
-        [states[0] for states in node_states],
-        axis=0,
-    )
+    initial_average = np.mean([states[0] for states in node_states], axis=0)
 
     print(f"\nInitial average: {initial_average}")
 
@@ -112,13 +107,7 @@ def main() -> None:
 
     _, ax = plt.subplots()
 
-    colors = [
-        "tab:blue",
-        "tab:orange",
-        "tab:green",
-        "tab:red",
-        "tab:purple",
-    ]
+    colors = ["tab:blue", "tab:orange", "tab:green", "tab:red", "tab:purple"]
 
     for i, states in enumerate(node_states):
         for j in range(N_STATE):

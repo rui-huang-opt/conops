@@ -6,7 +6,7 @@
 
 It provides two communication implementations:
 
-- **`Network`** — a Rust-backed TCP implementation with neighbor discovery, automatic exchange IDs, fail-fast communication, and graceful shutdown.
+- **`Network`** — a Rust-backed TCP implementation with neighbor discovery, dynamic topology reconfiguration, automatic exchange IDs, fail-fast communication, and graceful shutdown.
 - **`LiteNetwork`** — the original Python/ZeroMQ-based implementation, retained for lightweight experiments, backward compatibility, and reproducibility of earlier research results.
 
 Both implementations provide a similar interface for exchanging NumPy arrays and performing common consensus operations.
@@ -101,10 +101,10 @@ print(f"Node {node_id} initial state: {x}")
 
 try:
     network.start()
-    network.wait_connected(timeout=30)
+    network.wait_connected()
 
     for k in range(50):
-        x = x - alpha * network.laplacian(x, timeout=30)
+        x = x - alpha * network.laplacian(x)
 
 finally:
     network.close()
@@ -127,11 +127,7 @@ The Rust-backed `Network` supports automatic discovery and manual endpoint confi
 By default, UDP scouting discovers neighbors through multicast SCOUT messages and unicast HELLO responses, both carrying TCP listening port information.
 
 ```python
-network = Network(
-    node_id="1",
-    neighbors={"2": 0.45, "5": 0.45},
-    group_id="consensus-demo",
-)
+network = Network(node_id="1", neighbors={"2": 0.45, "5": 0.45})
 ```
 
 The optional `group_id` separates independent discovery groups. Nodes participating in the same network should use the same group ID.
@@ -154,7 +150,7 @@ network = Network(
 )
 ```
 
-The mapping must contain the local node and all its configured neighbors. The hostnames in this example must resolve to reachable machines or containers.
+The mapping must contain exactly the local node and its configured neighbors. The hostnames in this example must resolve to reachable machines or containers.
 
 ### Selecting a Network Interface
 
@@ -189,11 +185,43 @@ The following sections describe the behavior of the Rust-backed `Network`.
 
 Exchange IDs are assigned automatically. No explicit `key` argument is required or supported.
 
-Each completed exchange advances the internal exchange ID. Participating neighbors must perform compatible exchanges in the same logical order.
+Within each topology epoch, exchange IDs start at zero. Each completed exchange advances the internal exchange ID. Participating neighbors must use the same epoch and perform compatible exchanges in the same logical order.
+
+### Dynamic Topology
+
+The neighbor set remains fixed within each epoch but can be changed between exchanges using `reconfigure()`. For example, while node 1 is running, replace neighbor 5 with neighbor 3:
+
+```python
+network.reconfigure(
+    neighbors={"2": 0.45, "3": 0.45},
+    epoch=1,
+    timeout=30,
+)
+```
+
+The initial epoch defaults to `0` and can be set when constructing `Network`. The current epoch is available through `network.epoch`. Each reconfiguration must explicitly specify an epoch greater than the current one.
+
+During reconfiguration:
+
+- TCP connections to retained neighbors are reused.
+- Connections to removed neighbors are closed gracefully.
+- Connections to new neighbors are established.
+- The neighbor mapping (including weights) is updated, and exchange IDs restart at zero.
+- The local listening port and discovery mode remain unchanged.
+
+In automatic discovery mode, omit `peer_endpoints`. In manual configuration mode, provide the updated mapping containing the local node and exactly its new neighbors. The local port and addresses of retained neighbors must remain unchanged.
+
+Reconfiguration requires a healthy network with all old neighbors connected and no exchange in progress. The application must coordinate continuing participants at a common logical exchange boundary using the same target epoch. Departing nodes may close gracefully, and joining nodes may construct a network with the new epoch.
+
+`reconfigure()` returns when the node's new neighbors are connected; it is not a global barrier. Do not overlap reconfiguration with other operations on the same network. If the application needs global readiness before resuming computation, it must coordinate that separately.
+
+The optional `timeout` covers the entire reconfiguration, including the old topology handshake and new connection setup. It defaults to `None` (no timeout). If reconfiguration fails after submission, the session is invalidated; close the network and coordinate recovery before continuing.
+
+See the [architecture documentation](docs/architecture.md) for implementation details.
 
 ### Failure Handling
 
-Initial connection attempts are retried automatically. Once a connection is established, communication follows a fail-fast design.
+Connection attempts are retried automatically while configuring a topology. Once a connection is established, communication follows a fail-fast design.
 
 Established connection failures, protocol errors, and failed submitted exchanges invalidate the current session. No transparent reconnection or message replay is performed.
 
@@ -261,10 +289,6 @@ network.close(timeout=0)
 
 This option can be used to abort an active session or clean up after an application error.
 
-### Protocol Compatibility
-
-The current TCP protocol is incompatible with earlier acknowledgment-based versions of `Network`. All participating nodes must use compatible versions of ConOps.
-
 ## LiteNetwork
 
 `LiteNetwork` is the original Python/ZeroMQ implementation of ConOps, previously provided under the name `Network`.
@@ -286,7 +310,7 @@ finally:
     network.close()
 ```
 
-`LiteNetwork` does not provide exchange ID tracking, application-level acknowledgments, message replay, or a FINISH handshake.
+`LiteNetwork` does not provide dynamic topology reconfiguration, exchange ID tracking, application-level acknowledgments, message replay, or a FINISH handshake.
 
 Outgoing payloads use `copy=False`. ZeroMQ may continue accessing the underlying buffers after an exchange returns, so in-place modifications and buffer reuse may be unsafe.
 

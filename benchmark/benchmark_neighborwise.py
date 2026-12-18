@@ -7,9 +7,9 @@ No process barrier is used.
 
 Examples
 --------
-python benchmark_neighborwise.py --n_state 5 --n_iter 10000
-python benchmark_neighborwise.py --n_state 2000000 --no-copy
-python benchmark_neighborwise.py --n_state 2000000 --copy
+python benchmark_neighborwise.py --n-state 5 --n-iter 10000
+python benchmark_neighborwise.py --n-state 2000000 --no-copy
+python benchmark_neighborwise.py --n-state 2000000 --copy
 """
 
 import argparse
@@ -238,9 +238,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Persistent five-node localhost neighborwise benchmark"
     )
-    parser.add_argument("--n_iter", type=int, default=1000)
-    parser.add_argument("--n_state", type=int, default=5)
-    parser.add_argument("--n_warmup", type=int, default=5)
+    parser.add_argument("--n-iter", type=int, default=1000)
+    parser.add_argument("--n-state", type=int, default=5)
+    parser.add_argument("--n-warmup", type=int, default=5)
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--group_id", default=None)
     parser.add_argument(

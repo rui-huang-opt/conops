@@ -9,7 +9,7 @@ class CoreNetwork:
         *,
         neighbors: list[str] | None = None,
         group_id: str = "default",
-        peer_endpoints: dict[str, str] | None = None,
+        addresses: dict[str, str] | None = None,
         interface: str | None = None,
         max_message_size: int = 64 * 1024 * 1024,
         max_early_bytes: int = 128 * 1024 * 1024,
@@ -26,7 +26,7 @@ class CoreNetwork:
         neighbors: list[str],
         *,
         epoch: int,
-        peer_endpoints: dict[str, str] | None = None,
+        addresses: dict[str, str] | None = None,
         timeout: float | None = None,
     ) -> None: ...
     def exchange_array(

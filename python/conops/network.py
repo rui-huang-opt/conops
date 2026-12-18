@@ -114,9 +114,9 @@ class Network:
         self._neighbors = dict(neighbors)
         self._transform = transform if transform is not None else Identity()
 
-        peer_endpoints_ = None
+        addresses = None
         if peer_endpoints is not None:
-            port, peer_endpoints_ = self._resolve_peer_endpoints(
+            port, addresses = self._resolve_peer_endpoints(
                 peer_endpoints,
                 port,
                 self._neighbors,
@@ -130,7 +130,7 @@ class Network:
             port,
             neighbors=list(self._neighbors),
             group_id=group_id,
-            peer_endpoints=peer_endpoints_,
+            addresses=addresses,
             interface=interface,
             max_message_size=max_message_size,
             max_early_bytes=max_early_bytes,
@@ -178,22 +178,40 @@ class Network:
         timeout: float | None = None,
     ) -> None:
         """
-        Replace the current topology and wait for new neighbors.
+        Replace the current topology and wait for all configured neighbors.
 
-        All connections are rebuilt and exchange IDs reset to zero.
-        The local port and discovery mode remain unchanged.
+        Connections to retained neighbors are reused, removed connections are
+        closed, and new connections are established. Exchange IDs reset to zero.
 
+        Parameters
+        ----------
+        neighbors : Mapping[str, float]
+            New neighbor IDs and their associated weights.
+
+        epoch : int
+            Target topology epoch. Must be explicitly specified and greater
+            than the current epoch.
+
+        peer_endpoints : Mapping[str, str] | None, optional
+            Updated TCP endpoints for the local node and all new neighbors.
+            Required in static mode and omitted in automatic discovery mode.
+            The local port and retained peer endpoints must remain unchanged.
+
+        timeout : float | None, optional
+            Timeout in seconds for the entire reconfiguration process.
+            Must be positive if specified. Defaults to None (no timeout).
+
+        Notes
+        -----
         Participants must coordinate reconfiguration at an exchange boundary
-        using the same increasing epoch. Departing nodes may close gracefully,
+        using the same target epoch. Departing nodes may close gracefully,
         and joining nodes may start with the new epoch.
 
-        In static mode, provide the updated endpoint mapping with the same
-        local port. In automatic discovery mode, omit peer_endpoints.
+        The local listening port and discovery mode remain unchanged.
 
         Do not overlap reconfiguration with other network operations.
-        The timeout covers both graceful disconnection and new connections.
         If reconfiguration fails after submission, close the network before
-        attempting recovery.
+        attempting coordinated recovery.
         """
         if (peer_endpoints is not None) != self._static_endpoints:
             raise ValueError(
@@ -213,7 +231,7 @@ class Network:
         self._core.reconfigure(
             list(new_neighbors),
             epoch=epoch,
-            peer_endpoints=addresses,
+            addresses=addresses,
             timeout=timeout,
         )
 

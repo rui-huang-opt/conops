@@ -381,17 +381,33 @@ fn start_handshake(
     });
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct EpochBoundary {
+    next_id: u64,
+    next_epoch: Option<u64>,
+}
+
+impl EpochBoundary {
+    fn name(&self) -> &'static str {
+        if self.next_epoch.is_some() {
+            "SWITCH"
+        } else {
+            "FINISH"
+        }
+    }
+}
+
 enum PeerEvent {
     Data {
         peer: PeerIndex,
         exchange_id: u64,
         data: Bytes,
     },
-    Finish {
+    Boundary {
         peer: PeerIndex,
-        next_id: u64,
+        boundary: EpochBoundary,
     },
-    FinishSent {
+    BoundarySent {
         peer: PeerIndex,
     },
     Closed {
@@ -403,16 +419,16 @@ enum PeerEvent {
 // DATA retains an owned snapshot or a borrowed exporter.
 enum Outbound {
     Data(DataFrame),
-    Finish(u64),
+    Boundary(EpochBoundary),
 }
 
 struct PeerConnection {
     sender: async_mpsc::Sender<Outbound>,
-    reader: JoinHandle<()>,
-    writer: JoinHandle<()>,
+    reader: JoinHandle<Option<FrameReader<OwnedReadHalf>>>,
+    writer: JoinHandle<Option<OwnedWriteHalf>>,
     next_recv_id: u64,
-    received_finish: Option<u64>,
-    finish_sent: bool,
+    received_boundary: Option<EpochBoundary>,
+    boundary_sent: bool,
 }
 
 /// Stable names/indices plus the currently live sessions. The fixed layout is
@@ -511,12 +527,28 @@ impl ExchangeContext {
 struct TopologyUpdate {
     epoch: u64,
     neighbors: HashSet<String>,
-    peer_endpoints: Option<HashMap<String, String>>,
+    addresses: Option<HashMap<String, String>>,
 }
 
 enum DrainPurpose {
     Shutdown,
     Reconfigure(Box<TopologyUpdate>),
+}
+
+impl DrainPurpose {
+    fn boundary(&self, peer_id: &str, next_id: u64) -> EpochBoundary {
+        let next_epoch = match self {
+            Self::Reconfigure(topology) if topology.neighbors.contains(peer_id) => {
+                Some(topology.epoch)
+            }
+            _ => None,
+        };
+
+        EpochBoundary {
+            next_id,
+            next_epoch,
+        }
+    }
 }
 
 struct DrainRequest {
@@ -567,10 +599,13 @@ struct ConnectionSetup {
 }
 
 impl ConnectionSetup {
-    fn new(discovery: Option<Discovery>, peer_endpoints: Option<HashMap<String, String>>) -> Self {
+    fn new(
+        discovery: Option<Discovery>,
+        static_addresses: Option<HashMap<String, String>>,
+    ) -> Self {
         let (event_tx, event_rx) = async_mpsc::unbounded_channel();
 
-        let addresses = peer_endpoints
+        let addresses = static_addresses
             .unwrap_or_default()
             .into_iter()
             .map(|(peer_id, address)| (peer_id, vec![address]))
@@ -650,13 +685,11 @@ async fn handshake(
 
 // The buffered reader lives for the entire TCP session.
 async fn read_peer(
-    reader: OwnedReadHalf,
+    mut reader: FrameReader<OwnedReadHalf>,
     peer: PeerIndex,
     max_message_size: usize,
     events: async_mpsc::Sender<PeerEvent>,
-) {
-    let mut reader = FrameReader::new(reader);
-
+) -> Option<FrameReader<OwnedReadHalf>> {
     loop {
         let received = async {
             let frame = reader.recv(max_message_size).await?;
@@ -675,9 +708,29 @@ async fn read_peer(
             },
 
             Ok(message::Message::Finish { next_id }) => {
-                let _ = events.send(PeerEvent::Finish { peer, next_id }).await;
+                let boundary = EpochBoundary {
+                    next_id,
+                    next_epoch: None,
+                };
+                let _ = events.send(PeerEvent::Boundary { peer, boundary }).await;
+                return None;
+            }
 
-                return;
+            Ok(message::Message::Switch { next_id, epoch }) => {
+                let boundary = EpochBoundary {
+                    next_id,
+                    next_epoch: Some(epoch),
+                };
+                if events
+                    .send(PeerEvent::Boundary { peer, boundary })
+                    .await
+                    .is_err()
+                {
+                    return None;
+                }
+
+                // Keep any bytes already buffered for the next epoch.
+                return Some(reader);
             }
 
             Err(err) => {
@@ -688,12 +741,12 @@ async fn read_peer(
                     })
                     .await;
 
-                return;
+                return None;
             }
         };
 
         if events.send(event).await.is_err() {
-            return;
+            return None;
         }
     }
 }
@@ -704,7 +757,7 @@ async fn write_peer(
     peer: PeerIndex,
     max_message_size: usize,
     events: async_mpsc::Sender<PeerEvent>,
-) {
+) -> Option<OwnedWriteHalf> {
     while let Some(frame) = outbound.recv().await {
         let result = match frame {
             Outbound::Data(DataFrame::Owned(data)) => {
@@ -716,28 +769,39 @@ async fn write_peer(
                     .await
             }
 
-            Outbound::Finish(next_id) => {
-                let frame = message::encode_finish(next_id);
+            Outbound::Boundary(boundary) => {
+                let frame = match boundary.next_epoch {
+                    Some(epoch) => message::encode_switch(boundary.next_id, epoch),
+                    None => message::encode_finish(boundary.next_id),
+                };
 
                 let result = async {
                     send_message(&mut writer, &frame, max_message_size).await?;
-
-                    writer.shutdown().await
+                    if boundary.next_epoch.is_none() {
+                        writer.shutdown().await?;
+                    }
+                    Ok::<(), io::Error>(())
                 }
                 .await;
 
                 let event = match result {
-                    Ok(()) => PeerEvent::FinishSent { peer },
-
-                    Err(err) => PeerEvent::Closed {
-                        peer,
-                        reason: err.to_string(),
-                    },
+                    Ok(()) => PeerEvent::BoundarySent { peer },
+                    Err(err) => {
+                        let _ = events
+                            .send(PeerEvent::Closed {
+                                peer,
+                                reason: err.to_string(),
+                            })
+                            .await;
+                        return None;
+                    }
                 };
 
-                let _ = events.send(event).await;
+                if events.send(event).await.is_err() {
+                    return None;
+                }
 
-                return;
+                return boundary.next_epoch.map(|_| writer);
             }
         };
 
@@ -749,8 +813,37 @@ async fn write_peer(
                 })
                 .await;
 
-            return;
+            return None;
         }
+    }
+
+    None
+}
+
+fn spawn_peer(
+    reader: FrameReader<OwnedReadHalf>,
+    writer: OwnedWriteHalf,
+    index: PeerIndex,
+    max_message_size: usize,
+    events: &async_mpsc::Sender<PeerEvent>,
+) -> PeerConnection {
+    let (sender, outbound) = async_mpsc::channel(SEND_QUEUE_SIZE);
+    let reader = tokio::spawn(read_peer(reader, index, max_message_size, events.clone()));
+    let writer = tokio::spawn(write_peer(
+        writer,
+        outbound,
+        index,
+        max_message_size,
+        events.clone(),
+    ));
+
+    PeerConnection {
+        sender,
+        reader,
+        writer,
+        next_recv_id: 0,
+        received_boundary: None,
+        boundary_sent: false,
     }
 }
 
@@ -781,28 +874,15 @@ fn register_peer(
         let index = peers.intern(&peer_id);
 
         let (reader, writer) = stream.into_split();
-        let (sender, outbound) = async_mpsc::channel(SEND_QUEUE_SIZE);
-
-        let reader_task = tokio::spawn(read_peer(reader, index, max_message_size, events.clone()));
-
-        let writer_task = tokio::spawn(write_peer(
-            writer,
-            outbound,
-            index,
-            max_message_size,
-            events.clone(),
-        ));
-
         peers.live.insert(
             index,
-            PeerConnection {
-                sender,
-                reader: reader_task,
-                writer: writer_task,
-                next_recv_id: 0,
-                received_finish: None,
-                finish_sent: false,
-            },
+            spawn_peer(
+                FrameReader::new(reader),
+                writer,
+                index,
+                max_message_size,
+                events,
+            ),
         );
 
         peers.refresh_manual_layout();
@@ -855,10 +935,10 @@ fn prepare_exchange(
     if let Some((&index, _)) = peers
         .live
         .iter()
-        .find(|(_, peer)| peer.received_finish.is_some())
+        .find(|(_, peer)| peer.received_boundary.is_some())
     {
         return Err(format!(
-            "Peer {} has finished its exchange session",
+            "Peer {} has finished its exchange epoch",
             peers.ids[index]
         ));
     }
@@ -927,56 +1007,76 @@ fn complete_exchange(exchange: &mut ExchangeContext) -> Result<(), String> {
         .map_err(|_| "Exchange caller stopped waiting".to_owned())
 }
 
-fn queue_finish(peers: &PeerConnections, next_id: u64) -> Result<(), String> {
+fn queue_boundary(
+    peers: &PeerConnections,
+    next_id: u64,
+    purpose: &DrainPurpose,
+) -> Result<(), String> {
     let mut permits = Vec::with_capacity(peers.live.len());
 
     for (&index, peer) in &peers.live {
+        let peer_id = &peers.ids[index];
+        let boundary = purpose.boundary(peer_id, next_id);
+
         if peer.next_recv_id != next_id {
             return Err(format!(
-                "Cannot finish: exchange count mismatch with {}",
-                peers.ids[index]
+                "Cannot finish: exchange count mismatch with {peer_id}"
             ));
         }
 
-        if peer.received_finish.is_some_and(|id| id != next_id) {
-            return Err(format!(
-                "Final exchange count mismatch with {}",
-                peers.ids[index]
-            ));
+        if peer
+            .received_boundary
+            .is_some_and(|received| received != boundary)
+        {
+            return Err(format!("Epoch boundary mismatch with {peer_id}"));
         }
 
         let permit = peer
             .sender
             .try_reserve()
-            .map_err(|err| format!("Cannot queue FINISH to {}: {err}", peers.ids[index]))?;
+            .map_err(|err| format!("Cannot queue {} to {peer_id}: {err}", boundary.name()))?;
 
-        permits.push(permit);
+        permits.push((permit, boundary));
     }
 
-    for permit in permits {
-        permit.send(Outbound::Finish(next_id));
+    for (permit, boundary) in permits {
+        permit.send(Outbound::Boundary(boundary));
     }
 
     Ok(())
 }
 
-fn drain_complete(drain: &DrainRequest, peers: &PeerConnections) -> bool {
-    peers
-        .live
-        .values()
-        .all(|peer| peer.finish_sent && peer.received_finish == Some(drain.next_id))
+fn drain_complete(drain: &DrainRequest, peers: &PeerConnections) -> Result<bool, String> {
+    let mut complete = true;
+
+    for (&index, peer) in &peers.live {
+        let peer_id = &peers.ids[index];
+        let expected = drain.purpose.boundary(peer_id, drain.next_id);
+
+        if peer
+            .received_boundary
+            .is_some_and(|received| received != expected)
+        {
+            return Err(format!("Epoch boundary mismatch with {peer_id}"));
+        }
+
+        complete &= peer.boundary_sent && peer.received_boundary == Some(expected);
+    }
+
+    Ok(complete)
 }
 
 fn handle_peer_event(
     event: PeerEvent,
     peers: &mut PeerConnections,
     exchange: &mut ExchangeContext,
+    epoch: u64,
     quiescing: bool,
 ) -> Result<(), String> {
     let peer = match &event {
         PeerEvent::Data { peer, .. }
-        | PeerEvent::Finish { peer, .. }
-        | PeerEvent::FinishSent { peer }
+        | PeerEvent::Boundary { peer, .. }
+        | PeerEvent::BoundarySent { peer }
         | PeerEvent::Closed { peer, .. } => *peer,
     };
 
@@ -994,8 +1094,8 @@ fn handle_peer_event(
                 return Err(format!("Received DATA from {peer_id} during shutdown"));
             }
 
-            if connection.received_finish.is_some() {
-                return Err(format!("Received DATA from {peer_id} after FINISH"));
+            if connection.received_boundary.is_some() {
+                return Err(format!("Received DATA from {peer_id} after epoch boundary"));
             }
 
             if exchange_id != connection.next_recv_id {
@@ -1040,17 +1140,27 @@ fn handle_peer_event(
             complete_exchange(exchange)?;
         }
 
-        PeerEvent::Finish { next_id, .. } => {
-            if connection.received_finish.is_some() {
-                return Err(format!("Duplicate FINISH from {peer_id}"));
+        PeerEvent::Boundary { boundary, .. } => {
+            let next_id = boundary.next_id;
+            let kind = boundary.name();
+
+            if connection.received_boundary.is_some() {
+                return Err(format!("Duplicate {kind} from {peer_id}"));
             }
 
             if next_id != connection.next_recv_id {
                 return Err(format!(
-                    "Invalid FINISH from {peer_id}: \
+                    "Invalid {kind} from {peer_id}: \
                      expected {}, got {next_id}",
                     connection.next_recv_id
                 ));
+            }
+
+            if boundary
+                .next_epoch
+                .is_some_and(|next_epoch| next_epoch <= epoch)
+            {
+                return Err(format!("Invalid SWITCH epoch from {peer_id}"));
             }
 
             let expected = match exchange.pending.as_ref() {
@@ -1077,15 +1187,17 @@ fn handle_peer_event(
                 ));
             }
 
-            connection.received_finish = Some(next_id);
+            connection.received_boundary = Some(boundary);
         }
 
-        PeerEvent::FinishSent { .. } => {
-            if !quiescing || connection.finish_sent {
-                return Err(format!("Unexpected FINISH completion for {peer_id}"));
+        PeerEvent::BoundarySent { .. } => {
+            if !quiescing || connection.boundary_sent {
+                return Err(format!(
+                    "Unexpected epoch boundary completion for {peer_id}"
+                ));
             }
 
-            connection.finish_sent = true;
+            connection.boundary_sent = true;
         }
 
         PeerEvent::Closed { reason, .. } => {
@@ -1113,7 +1225,7 @@ async fn run_network(
     mut neighbors: Option<HashSet<String>>,
     group_id: String,
     mut epoch: u64,
-    peer_endpoints: Option<HashMap<String, String>>,
+    addresses: Option<HashMap<String, String>>,
     interface: Option<Ipv4Addr>,
     config: NetworkConfig,
     failure: SessionFailure,
@@ -1142,7 +1254,7 @@ async fn run_network(
     let actual_port = local_addr.port();
 
     // UDP scouting is used only for automatic discovery.
-    let discovery = if neighbors.is_some() && peer_endpoints.is_none() {
+    let discovery = if neighbors.is_some() && addresses.is_none() {
         match Discovery::new(&node_id, actual_port, &group_id, interface) {
             Ok(discovery) => Some(discovery),
             Err(err) => {
@@ -1158,7 +1270,7 @@ async fn run_network(
 
     let _ = ready_tx.send(Ok(()));
 
-    let mut setup = ConnectionSetup::new(discovery, peer_endpoints);
+    let mut setup = ConnectionSetup::new(discovery, addresses);
 
     let (mut peer_event_tx, mut peer_event_rx) = async_mpsc::channel::<PeerEvent>(EVENT_QUEUE_SIZE);
 
@@ -1363,7 +1475,7 @@ async fn run_network(
                         let result = if Instant::now() >= deadline {
                             Err("Drain timed out".into())
                         } else {
-                            queue_finish(&peers, exchange.next_id)
+                            queue_boundary(&peers, exchange.next_id, &DrainPurpose::Shutdown)
                         };
 
                         match result {
@@ -1393,7 +1505,9 @@ async fn run_network(
                         reply,
                     }) => {
                         // A planned topology change requires a healthy, idle old topology.
-                        let result = if topology.epoch <= epoch {
+                        let new_epoch = topology.epoch;
+                        let purpose = DrainPurpose::Reconfigure(topology);
+                        let result = if new_epoch <= epoch {
                             Err("New epoch must be greater than the current epoch".into())
                         } else if !matches!(
                             phase,
@@ -1410,7 +1524,7 @@ async fn run_network(
                         } else if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                             Err("Reconfiguration timed out".into())
                         } else {
-                            queue_finish(&peers, exchange.next_id)
+                            queue_boundary(&peers, exchange.next_id, &purpose)
                         };
 
                         if let Err(reason) = result {
@@ -1425,7 +1539,7 @@ async fn run_network(
                         phase = NetworkPhase::Draining(DrainRequest {
                             deadline,
                             next_id: exchange.next_id,
-                            purpose: DrainPurpose::Reconfigure(topology),
+                            purpose,
                             reply,
                         });
                     }
@@ -1565,7 +1679,7 @@ async fn run_network(
                 };
 
                 if let Err(reason) =
-                    handle_peer_event(peer_event, &mut peers, &mut exchange, quiescing)
+                    handle_peer_event(peer_event, &mut peers, &mut exchange, epoch, quiescing)
                 {
                     break 'network Some(reason);
                 }
@@ -1577,7 +1691,7 @@ async fn run_network(
                     };
 
                     if let Err(reason) =
-                        handle_peer_event(peer_event, &mut peers, &mut exchange, quiescing)
+                        handle_peer_event(peer_event, &mut peers, &mut exchange, epoch, quiescing)
                     {
                         break 'network Some(reason);
                     }
@@ -1593,7 +1707,12 @@ async fn run_network(
                 break 'network Some(request.timeout_reason());
             }
 
-            if drain_complete(request, &peers) {
+            let complete = match drain_complete(request, &peers) {
+                Ok(complete) => complete,
+                Err(reason) => break 'network Some(reason),
+            };
+
+            if complete {
                 let NetworkPhase::Draining(request) =
                     std::mem::replace(&mut phase, NetworkPhase::Drained)
                 else {
@@ -1609,17 +1728,10 @@ async fn run_network(
                         let TopologyUpdate {
                             epoch: new_epoch,
                             neighbors: new_neighbors,
-                            peer_endpoints,
+                            addresses,
                         } = *topology;
 
-                        // Each reader/writer has finished its old TCP stream.
-                        // New channels isolate late events from the old peer indices.
-                        for (_, peer) in peers.live.drain() {
-                            peer.reader.abort();
-                            peer.writer.abort();
-                        }
-
-                        let discovery = if peer_endpoints.is_none() {
+                        let discovery = if addresses.is_none() {
                             match Discovery::new(&node_id, actual_port, &group_id, interface) {
                                 Ok(discovery) => Some(discovery),
                                 Err(err) => {
@@ -1634,15 +1746,47 @@ async fn run_network(
 
                         epoch = new_epoch;
                         neighbors = Some(new_neighbors);
-                        setup = ConnectionSetup::new(discovery, peer_endpoints);
+                        setup = ConnectionSetup::new(discovery, addresses);
                         (peer_event_tx, peer_event_rx) =
                             async_mpsc::channel::<PeerEvent>(EVENT_QUEUE_SIZE);
-                        peers = PeerConnections::new(neighbors.as_ref());
+                        let old_peers =
+                            std::mem::replace(&mut peers, PeerConnections::new(neighbors.as_ref()));
                         exchange = ExchangeContext::new(config.max_early_bytes, peers.ids.len());
 
-                        // Zero-neighbor nodes complete immediately, without waiting
-                        // for an event which might never arrive.
-                        if peers.ids.is_empty() {
+                        // All old tasks have reported their epoch boundary. Keep the
+                        // stream halves of shared peers, including buffered input.
+                        // New tasks use the new peer indices and event channel.
+                        for (old_index, peer) in old_peers.live {
+                            let peer_id = &old_peers.ids[old_index];
+                            if let Some(index) = peers.index(peer_id) {
+                                match (peer.reader.await, peer.writer.await) {
+                                    (Ok(Some(reader)), Ok(Some(writer))) => {
+                                        peers.live.insert(
+                                            index,
+                                            spawn_peer(
+                                                reader,
+                                                writer,
+                                                index,
+                                                config.max_message_size,
+                                                &peer_event_tx,
+                                            ),
+                                        );
+                                    }
+                                    _ => {
+                                        let reason =
+                                            format!("Cannot retain connection to {peer_id}");
+                                        let _ = request.reply.send(Err(reason.clone()));
+                                        break 'network Some(reason);
+                                    }
+                                }
+                            } else {
+                                peer.reader.abort();
+                                peer.writer.abort();
+                            }
+                        }
+
+                        // Complete immediately when no new connections are needed.
+                        if peers.live.len() == peers.ids.len() {
                             if request
                                 .deadline
                                 .is_some_and(|deadline| Instant::now() >= deadline)
@@ -1726,7 +1870,7 @@ pub struct CoreNetwork {
     epoch: u64,
     neighbors: Option<HashSet<String>>,
     group_id: String,
-    peer_endpoints: Option<HashMap<String, String>>,
+    addresses: Option<HashMap<String, String>>,
     interface: Option<Ipv4Addr>,
     config: NetworkConfig,
     exchange_session: Mutex<ExchangeSession>,
@@ -1748,18 +1892,19 @@ impl CoreNetwork {
         Ok(expected)
     }
 
-    fn validate_peer_endpoints(
+    fn validate_addresses(
         neighbors: &HashSet<String>,
-        endpoints: &HashMap<String, String>,
+        addresses: &HashMap<String, String>,
     ) -> PyResult<()> {
-        if endpoints.len() != neighbors.len()
-            || endpoints.keys().any(|id| !neighbors.contains(id))
-            || endpoints.values().any(String::is_empty)
+        if addresses.len() != neighbors.len()
+            || addresses.keys().any(|id| !neighbors.contains(id))
+            || addresses.values().any(String::is_empty)
         {
             return Err(PyValueError::new_err(
-                "peer_endpoints must contain exactly the configured neighbors with nonempty addresses",
+                "addresses must contain exactly the configured neighbors with nonempty addresses",
             ));
         }
+
         Ok(())
     }
 
@@ -1972,7 +2117,7 @@ impl CoreNetwork {
         *,
         neighbors=None,
         group_id="default",
-        peer_endpoints=None,
+        addresses=None,
         interface=None,
         max_message_size=DEFAULT_MAX_MESSAGE_SIZE,
         max_early_bytes=DEFAULT_MAX_EARLY_BYTES,
@@ -1983,7 +2128,7 @@ impl CoreNetwork {
         port: u16,
         neighbors: Option<Vec<String>>,
         group_id: &str,
-        peer_endpoints: Option<HashMap<String, String>>,
+        addresses: Option<HashMap<String, String>>,
         interface: Option<String>,
         max_message_size: usize,
         max_early_bytes: usize,
@@ -2001,11 +2146,11 @@ impl CoreNetwork {
             .map(|ids| Self::validate_neighbors(&node_id, ids))
             .transpose()?;
 
-        if let Some(endpoints) = peer_endpoints.as_ref() {
-            let expected = neighbors.as_ref().ok_or_else(|| {
-                PyValueError::new_err("peer_endpoints requires configured neighbors")
-            })?;
-            Self::validate_peer_endpoints(expected, endpoints)?;
+        if let Some(addresses) = &addresses {
+            let expected = neighbors
+                .as_ref()
+                .ok_or_else(|| PyValueError::new_err("addresses require configured neighbors"))?;
+            Self::validate_addresses(expected, addresses)?;
         }
 
         let interface = interface
@@ -2046,7 +2191,7 @@ impl CoreNetwork {
             epoch,
             neighbors,
             group_id: group_id.to_owned(),
-            peer_endpoints,
+            addresses,
             interface,
             config,
             exchange_session: Mutex::new(ExchangeSession::default()),
@@ -2073,7 +2218,7 @@ impl CoreNetwork {
         let neighbors = self.neighbors.clone();
         let group_id = self.group_id.clone();
         let epoch = self.epoch;
-        let peer_endpoints = self.peer_endpoints.clone();
+        let addresses = self.addresses.clone();
         let interface = self.interface;
         let config = self.config;
         let failure = Arc::clone(&self.failure);
@@ -2085,18 +2230,8 @@ impl CoreNetwork {
 
             match rt {
                 Ok(rt) => rt.block_on(run_network(
-                    node_id,
-                    port,
-                    neighbors,
-                    group_id,
-                    epoch,
-                    peer_endpoints,
-                    interface,
-                    config,
-                    failure,
-                    stop_rx,
-                    command_rx,
-                    ready_tx,
+                    node_id, port, neighbors, group_id, epoch, addresses, interface, config,
+                    failure, stop_rx, command_rx, ready_tx,
                 )),
 
                 Err(err) => {
@@ -2205,15 +2340,15 @@ impl CoreNetwork {
         self.epoch
     }
 
-    /// Finish a healthy old topology and wait for the new one to connect.
+    /// Replace a healthy old topology, retaining shared TCP connections.
     /// The caller coordinates all affected nodes at an exchange boundary.
-    #[pyo3(signature = (neighbors, *, epoch, peer_endpoints=None, timeout=None))]
+    #[pyo3(signature = (neighbors, *, epoch, addresses=None, timeout=None))]
     pub fn reconfigure(
         &mut self,
         py: Python<'_>,
         neighbors: Vec<String>,
         epoch: u64,
-        peer_endpoints: Option<HashMap<String, String>>,
+        addresses: Option<HashMap<String, String>>,
         timeout: Option<f64>,
     ) -> PyResult<()> {
         if epoch <= self.epoch {
@@ -2231,13 +2366,35 @@ impl CoreNetwork {
         let neighbors = Self::validate_neighbors(&self.node_id, neighbors)?;
 
         // Keep the listener and discovery mode fixed in this API.
-        if peer_endpoints.is_some() != self.peer_endpoints.is_some() {
+        if addresses.is_some() != self.addresses.is_some() {
             return Err(PyValueError::new_err(
-                "reconfigure must preserve discovery mode; static mode requires new peer_endpoints",
+                "reconfigure must preserve discovery mode; static mode requires new addresses",
             ));
         }
-        if let Some(endpoints) = &peer_endpoints {
-            Self::validate_peer_endpoints(&neighbors, endpoints)?;
+        if let Some(new_addresses) = &addresses {
+            Self::validate_addresses(&neighbors, new_addresses)?;
+
+            // Retained peers must keep their existing addresses.
+            if let Some(old_addresses) = &self.addresses {
+                for (peer_id, address) in new_addresses {
+                    if old_addresses.get(peer_id).is_some_and(|old| old != address) {
+                        return Err(PyValueError::new_err(
+                            "Cannot change addresses of retained neighbors",
+                        ));
+                    }
+                }
+            }
+        }
+
+        if self.config.max_message_size < message::SWITCH_SIZE
+            && self
+                .neighbors
+                .as_ref()
+                .is_some_and(|old| !old.is_disjoint(&neighbors))
+        {
+            return Err(PyValueError::new_err(
+                "Retained connections require max_message_size >= 17 bytes",
+            ));
         }
 
         let deadline = match timeout {
@@ -2279,7 +2436,7 @@ impl CoreNetwork {
                 topology: Box::new(TopologyUpdate {
                     epoch,
                     neighbors: neighbors.clone(),
-                    peer_endpoints: peer_endpoints.clone(),
+                    addresses: addresses.clone(),
                 }),
                 deadline,
                 reply,
@@ -2329,7 +2486,7 @@ impl CoreNetwork {
             Ok(()) => {
                 self.epoch = epoch;
                 self.neighbors = Some(neighbors);
-                self.peer_endpoints = peer_endpoints;
+                self.addresses = addresses;
                 self.exchange_session = Mutex::new(ExchangeSession::default());
                 Ok(())
             }
@@ -3035,11 +3192,11 @@ mod tests {
                 index,
                 PeerConnection {
                     sender,
-                    reader: tokio::spawn(future::pending::<()>()),
-                    writer: tokio::spawn(future::pending::<()>()),
+                    reader: tokio::spawn(future::pending()),
+                    writer: tokio::spawn(future::pending()),
                     next_recv_id: 0,
-                    received_finish: None,
-                    finish_sent: false,
+                    received_boundary: None,
+                    boundary_sent: false,
                 },
             );
         }
@@ -3058,16 +3215,21 @@ mod tests {
             },
             &mut peers,
             &mut exchange,
+            0,
             false,
         )
         .unwrap();
         handle_peer_event(
-            PeerEvent::Finish {
+            PeerEvent::Boundary {
                 peer: 0,
-                next_id: 1,
+                boundary: EpochBoundary {
+                    next_id: 1,
+                    next_epoch: None,
+                },
             },
             &mut peers,
             &mut exchange,
+            0,
             false,
         )
         .unwrap();
@@ -3081,6 +3243,7 @@ mod tests {
             },
             &mut peers,
             &mut exchange,
+            0,
             false,
         )
         .unwrap();

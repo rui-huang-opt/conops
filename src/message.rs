@@ -1,20 +1,22 @@
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use std::io;
 
-use bytes::{Buf, BufMut, Bytes, BytesMut};
-
 // Outer: u32 big-endian length.
-// DATA: type (u8) | exchange ID (u64 BE) | metadata length (u32 BE)
-//       | metadata | payload.
+// DATA: type (u8) | exchange ID (u64 BE) | metadata length (u32 BE) | metadata | payload.
 // FINISH: type (u8) | next exchange ID (u64 BE).
+// SWITCH: type (u8) | next exchange ID (u64 BE) | new epoch (u64 BE).
 const TYPE_DATA: u8 = 0;
 const TYPE_FINISH: u8 = 2;
+const TYPE_SWITCH: u8 = 3;
 
 pub const HEADER_SIZE: usize = 1 + std::mem::size_of::<u64>();
+pub const SWITCH_SIZE: usize = HEADER_SIZE + std::mem::size_of::<u64>();
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Message {
     Data { exchange_id: u64, payload: Bytes },
     Finish { next_id: u64 },
+    Switch { next_id: u64, epoch: u64 },
 }
 
 /// One allocation for broadcast; Bytes clones share the allocation.
@@ -45,6 +47,17 @@ pub fn encode_finish(next_id: u64) -> Bytes {
 
     buffer.put_u8(TYPE_FINISH);
     buffer.put_u64(next_id);
+
+    buffer.freeze()
+}
+
+/// End an epoch while keeping the TCP connection open.
+pub fn encode_switch(next_id: u64, epoch: u64) -> Bytes {
+    let mut buffer = BytesMut::with_capacity(SWITCH_SIZE);
+
+    buffer.put_u8(TYPE_SWITCH);
+    buffer.put_u64(next_id);
+    buffer.put_u64(epoch);
 
     buffer.freeze()
 }
@@ -92,6 +105,16 @@ pub fn decode(mut buffer: Bytes) -> io::Result<Message> {
         TYPE_FINISH => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "FINISH must have no payload",
+        )),
+
+        TYPE_SWITCH if buffer.len() == std::mem::size_of::<u64>() => Ok(Message::Switch {
+            next_id: exchange_id,
+            epoch: buffer.get_u64(),
+        }),
+
+        TYPE_SWITCH => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SWITCH must carry exactly one epoch",
         )),
 
         _ => Err(io::Error::new(
