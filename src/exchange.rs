@@ -46,6 +46,8 @@ impl PeerLayout {
     }
 }
 
+type CompletedExchange = (HashMap<String, Bytes>, Vec<Option<Bytes>>);
+
 /// One payload per neighbor, without rebuilding a String HashSet/HashMap for
 /// every exchange. Payloads are moved, not copied; slot storage can be recycled.
 #[derive(Debug)]
@@ -108,7 +110,7 @@ impl Batch {
 
     /// String keys are materialized only at the Python-facing result boundary.
     /// The returned slot vector has retained capacity and contains no payloads.
-    pub fn take(mut self) -> Result<(HashMap<String, Bytes>, Vec<Option<Bytes>>), Self> {
+    pub fn take(mut self) -> Result<CompletedExchange, Self> {
         if !self.is_complete() {
             return Err(self);
         }
