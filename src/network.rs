@@ -4,7 +4,7 @@ use std::{
     future, io,
     net::{Ipv4Addr, SocketAddr},
     ptr,
-    sync::{Arc, Mutex, MutexGuard, Weak, mpsc},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, Weak, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -164,6 +164,8 @@ impl ExchangeData {
     }
 }
 
+type CommandSender = async_mpsc::UnboundedSender<Command>;
+
 enum Command {
     Connect {
         peer_id: String,
@@ -190,9 +192,6 @@ enum Command {
         topology: Box<TopologyUpdate>,
         deadline: Option<Instant>,
         reply: mpsc::Sender<Result<(), String>>,
-    },
-    AbortSession {
-        reason: String,
     },
 }
 
@@ -991,10 +990,10 @@ fn prepare_exchange(
         ));
     }
 
-    if let ExchangeData::Neighborwise(frames) = data {
-        if frames.len() != peers.live.len() || frames.keys().any(|id| !peers.contains_id(id)) {
-            return Err("Neighborwise states must match connected peers".into());
-        }
+    if let ExchangeData::Neighborwise(frames) = data
+        && (frames.len() != peers.live.len() || frames.keys().any(|id| !peers.contains_id(id)))
+    {
+        return Err("Neighborwise states must match connected peers".into());
     }
 
     let mut batch = Batch::new(
@@ -1288,7 +1287,19 @@ fn handle_peer_event(
     Ok(())
 }
 
-type SessionFailure = Arc<Mutex<Option<String>>>;
+/// First terminal error for one worker lifetime, shared across topology epochs.
+type SessionFailure = Arc<OnceLock<String>>;
+
+/// Publish before replying so the frontend cannot replace a worker error
+/// with a generic abort when it wakes up.
+fn fail_request<T>(
+    failure: &OnceLock<String>,
+    reply: mpsc::Sender<Result<T, String>>,
+    reason: String,
+) {
+    let first = failure.get_or_init(|| reason);
+    let _ = reply.send(Err(first.clone()));
+}
 
 async fn wait_deadline(deadline: Option<Instant>) {
     match deadline {
@@ -1358,10 +1369,10 @@ async fn run_network(
     let mut exchange = ExchangeContext::new(config.max_early_bytes, peers.ids.len());
     let mut phase = NetworkPhase::Configuring(None);
 
-    let terminal_error = 'network: loop {
+    'network: loop {
         let event = match &phase {
             NetworkPhase::Configuring(request) => tokio::select! {
-                _ = &mut stop_rx => break 'network None,
+                _ = &mut stop_rx => break 'network,
                 command = command_rx.recv() => NetworkEvent::Command(command),
                 peer_event = peer_event_rx.recv() => NetworkEvent::Peer(peer_event),
                 accepted = listener.accept() => NetworkEvent::Accepted(accepted),
@@ -1374,27 +1385,29 @@ async fn run_network(
                 } => NetworkEvent::Discovered(discovered_peer),
                 _ = setup.retry.tick(), if !setup.addresses.is_empty() => NetworkEvent::Retry,
                 _ = wait_deadline(request.as_ref().and_then(|request| request.deadline)) => {
-                        break 'network Some("Reconfiguration timed out".into());
-                    }
+                    let _ = failure.set("Reconfiguration timed out".into());
+                    break 'network;
+                }
             },
 
             NetworkPhase::Exchanging => tokio::select! {
-                _ = &mut stop_rx => break 'network None,
+                _ = &mut stop_rx => break 'network,
                 command = command_rx.recv() => NetworkEvent::Command(command),
                 peer_event = peer_event_rx.recv() => NetworkEvent::Peer(peer_event),
             },
 
             NetworkPhase::Draining(request) => tokio::select! {
-                _ = &mut stop_rx => break 'network None,
+                _ = &mut stop_rx => break 'network,
                 command = command_rx.recv() => NetworkEvent::Command(command),
                 peer_event = peer_event_rx.recv() => NetworkEvent::Peer(peer_event),
                 _ = wait_deadline(request.deadline) => {
-                        break 'network Some(request.timeout_reason());
-                    }
+                    let _ = failure.set(request.timeout_reason());
+                    break 'network;
+                }
             },
 
             NetworkPhase::Drained => tokio::select! {
-                _ = &mut stop_rx => break 'network None,
+                _ = &mut stop_rx => break 'network,
                 command = command_rx.recv() => NetworkEvent::Command(command),
             },
         };
@@ -1406,7 +1419,8 @@ async fn run_network(
                 }
 
                 Err(err) => {
-                    break 'network Some(format!("Accept failed: {err}"));
+                    let _ = failure.set(format!("Accept failed: {err}"));
+                    break 'network;
                 }
             },
 
@@ -1517,13 +1531,14 @@ async fn run_network(
                                 exchange.pending = Some(PendingExchange { batch, reply });
 
                                 if let Err(reason) = complete_exchange(&mut exchange) {
-                                    break 'network Some(reason);
+                                    let _ = failure.set(reason);
+                                    break 'network;
                                 }
                             }
 
                             Err(reason) => {
-                                let _ = reply.send(Err(reason.clone()));
-                                break 'network Some(reason);
+                                fail_request(&failure, reply, reason);
+                                break 'network;
                             }
                         }
                     }
@@ -1558,7 +1573,7 @@ async fn run_network(
 
                         if initializing {
                             let _ = reply.send(Ok(()));
-                            break 'network None;
+                            break 'network;
                         }
 
                         let result = if Instant::now() >= deadline {
@@ -1582,8 +1597,8 @@ async fn run_network(
                             }
 
                             Err(reason) => {
-                                let _ = reply.send(Err(reason.clone()));
-                                break 'network Some(reason);
+                                fail_request(&failure, reply, reason);
+                                break 'network;
                             }
                         }
                     }
@@ -1614,8 +1629,8 @@ async fn run_network(
                         };
 
                         if let Err(reason) = result {
-                            let _ = reply.send(Err(reason.clone()));
-                            break 'network Some(reason);
+                            fail_request(&failure, reply, reason);
+                            break 'network;
                         }
 
                         if matches!(phase, NetworkPhase::Configuring(None)) {
@@ -1630,12 +1645,7 @@ async fn run_network(
                         });
                     }
 
-                    // A late abort still invalidates the entire session.
-                    Some(Command::AbortSession { reason }) => break 'network Some(reason),
-
-                    None => {
-                        break 'network None;
-                    }
+                    None => break 'network,
                 }
             }
 
@@ -1658,7 +1668,8 @@ async fn run_network(
                         if let Err(reason) =
                             try_complete_configuration(&mut phase, &peers, &mut setup)
                         {
-                            break 'network Some(reason);
+                            let _ = failure.set(reason);
+                            break 'network;
                         }
                     }
                 }
@@ -1680,7 +1691,8 @@ async fn run_network(
                 }
 
                 None => {
-                    break 'network Some("Connection event channel stopped".into());
+                    let _ = failure.set("Connection event channel stopped".into());
+                    break 'network;
                 }
             },
 
@@ -1717,7 +1729,8 @@ async fn run_network(
                 }
 
                 None => {
-                    break 'network Some("UDP scouting stopped".into());
+                    let _ = failure.set("UDP scouting stopped".into());
+                    break 'network;
                 }
             },
 
@@ -1743,13 +1756,15 @@ async fn run_network(
             NetworkEvent::Peer(peer_event) => {
                 let quiescing = matches!(phase, NetworkPhase::Draining(_));
                 let Some(peer_event) = peer_event else {
-                    break 'network Some("Peer event channel stopped".into());
+                    let _ = failure.set("Peer event channel stopped".into());
+                    break 'network;
                 };
 
                 if let Err(reason) =
                     handle_peer_event(peer_event, &mut peers, &mut exchange, epoch, quiescing)
                 {
-                    break 'network Some(reason);
+                    let _ = failure.set(reason);
+                    break 'network;
                 }
 
                 // Batch only events that are already available.
@@ -1761,7 +1776,8 @@ async fn run_network(
                     if let Err(reason) =
                         handle_peer_event(peer_event, &mut peers, &mut exchange, epoch, quiescing)
                     {
-                        break 'network Some(reason);
+                        let _ = failure.set(reason);
+                        break 'network;
                     }
                 }
             }
@@ -1772,12 +1788,16 @@ async fn run_network(
                 .deadline
                 .is_some_and(|deadline| Instant::now() >= deadline)
             {
-                break 'network Some(request.timeout_reason());
+                let _ = failure.set(request.timeout_reason());
+                break 'network;
             }
 
             let complete = match drain_complete(request, &peers) {
                 Ok(complete) => complete,
-                Err(reason) => break 'network Some(reason),
+                Err(reason) => {
+                    let _ = failure.set(reason);
+                    break 'network;
+                }
             };
 
             if complete {
@@ -1804,8 +1824,8 @@ async fn run_network(
                                 Ok(discovery) => Some(discovery),
                                 Err(err) => {
                                     let reason = format!("Cannot restart UDP scouting: {err}");
-                                    let _ = request.reply.send(Err(reason.clone()));
-                                    break 'network Some(reason);
+                                    fail_request(&failure, request.reply, reason);
+                                    break 'network;
                                 }
                             }
                         } else {
@@ -1825,8 +1845,8 @@ async fn run_network(
                             .reuse_connections(old_peers, config.max_message_size, &peer_event_tx)
                             .await
                         {
-                            let _ = request.reply.send(Err(reason.clone()));
-                            break 'network Some(reason);
+                            fail_request(&failure, request.reply, reason);
+                            break 'network;
                         }
 
                         phase = NetworkPhase::Configuring(Some(ConfigureRequest {
@@ -1838,21 +1858,22 @@ async fn run_network(
                         if let Err(reason) =
                             try_complete_configuration(&mut phase, &peers, &mut setup)
                         {
-                            break 'network Some(reason);
+                            let _ = failure.set(reason);
+                            break 'network;
                         }
                     }
                 }
             }
         }
-    };
-
-    // Publish the failure independently of the Python exchange mutex.
-    if let Some(reason) = terminal_error.as_ref() {
-        *failure.lock().expect("failure mutex poisoned") = Some(reason.clone());
-        warn!("[{node_id}] Network session failed: {reason}");
     }
 
-    let reason = terminal_error.unwrap_or_else(|| "Network stopped".into());
+    let reason = match failure.get() {
+        Some(reason) => {
+            warn!("[{node_id}] Network session failed: {reason}");
+            reason.clone()
+        }
+        None => "Network stopped".into(),
+    };
 
     if let Some(active) = exchange.pending.take() {
         let _ = active.reply.send(Err(reason.clone()));
@@ -1878,24 +1899,31 @@ async fn run_network(
     info!("[{node_id}] Stopped");
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum ExchangeState {
-    #[default]
-    Active,
-    Failed,
-    Closing,
-}
-
 #[derive(Default)]
 struct ExchangeSession {
     next_id: u64,
-    state: ExchangeState,
+    closing: bool,
 }
 
 struct NetworkWorker {
-    commands: async_mpsc::UnboundedSender<Command>,
-    stop_tx: oneshot::Sender<()>,
+    commands: CommandSender,
+    stop_tx: Mutex<Option<oneshot::Sender<()>>>,
     thread: thread::JoinHandle<()>,
+}
+
+impl NetworkWorker {
+    // A frontend failure and a later close share the same one-shot signal.
+    fn stop(&self) {
+        let stop_tx = self
+            .stop_tx
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .take();
+
+        if let Some(tx) = stop_tx {
+            let _ = tx.send(());
+        }
+    }
 }
 
 #[pyclass]
@@ -1966,24 +1994,19 @@ impl CoreNetwork {
         Ok(ip)
     }
 
-    /// Retrieve a terminal error published by the network worker.
-    fn failure_reason(&self) -> Option<String> {
-        self.failure.lock().expect("failure mutex poisoned").clone()
-    }
-
     fn worker_error(&self, fallback: &str) -> PyErr {
-        PyRuntimeError::new_err(self.failure_reason().unwrap_or_else(|| fallback.to_owned()))
+        PyRuntimeError::new_err(
+            self.failure
+                .get()
+                .cloned()
+                .unwrap_or_else(|| fallback.to_owned()),
+        )
     }
 
-    fn check_failure(&self) -> PyResult<()> {
-        match self.failure_reason() {
-            Some(reason) => Err(PyRuntimeError::new_err(reason)),
-            None => Ok(()),
+    fn command_sender(&self) -> PyResult<&CommandSender> {
+        if let Some(reason) = self.failure.get() {
+            return Err(PyRuntimeError::new_err(reason.clone()));
         }
-    }
-
-    fn command_sender(&self) -> PyResult<&async_mpsc::UnboundedSender<Command>> {
-        self.check_failure()?;
 
         self.worker
             .as_ref()
@@ -1991,34 +2014,34 @@ impl CoreNetwork {
             .ok_or_else(|| PyRuntimeError::new_err("Node is not started"))
     }
 
-    /// Permit one synchronous exchange at a time and reject a terminal session.
-    fn lock_exchange(&self) -> PyResult<MutexGuard<'_, ExchangeSession>> {
+    // Only the first frontend failure needs to wake the worker. If the worker
+    // published the failure first, it is already stopping.
+    fn abort_session(&self, reason: String) {
+        if self.failure.set(reason).is_ok()
+            && let Some(worker) = &self.worker
+        {
+            worker.stop();
+        }
+    }
+
+    /// Check session health before encoding and keep the sender for submission.
+    fn lock_exchange(&self) -> PyResult<(MutexGuard<'_, ExchangeSession>, &CommandSender)> {
         let session = self
             .exchange_session
             .try_lock()
             .map_err(|_| PyRuntimeError::new_err("Another exchange or drain is in progress"))?;
 
-        self.command_sender()?;
+        let commands = self.command_sender()?;
 
-        match session.state {
-            ExchangeState::Active => {}
-
-            ExchangeState::Failed => {
-                return Err(PyRuntimeError::new_err(
-                    "Exchange session has failed; close and restart the network",
-                ));
-            }
-
-            ExchangeState::Closing => {
-                return Err(PyRuntimeError::new_err("Network is shutting down"));
-            }
+        if session.closing {
+            return Err(PyRuntimeError::new_err("Network is shutting down"));
         }
 
         if session.next_id == u64::MAX {
             return Err(PyRuntimeError::new_err("Exchange ID exhausted"));
         }
 
-        Ok(session)
+        Ok((session, commands))
     }
 
     /// A failure after submission is terminal, even if the worker had just
@@ -2036,16 +2059,7 @@ impl CoreNetwork {
             }
 
             Err(err) => {
-                session.state = ExchangeState::Failed;
-
-                if let Some(worker) = &self.worker {
-                    let _ = worker.commands.send(Command::AbortSession {
-                        reason: format!(
-                            "Exchange {exchange_id} cancelled after timeout or interruption"
-                        ),
-                    });
-                }
-
+                self.abort_session(format!("Exchange {exchange_id} failed after submission"));
                 Err(err)
             }
         }
@@ -2118,11 +2132,12 @@ impl CoreNetwork {
     fn exchange_encoded(
         &self,
         py: Python<'_>,
+        commands: &CommandSender,
         exchange_id: u64,
         data: ExchangeData,
         deadline: Option<Instant>,
     ) -> PyResult<HashMap<String, Py<PyMemoryView>>> {
-        let commands = self.command_sender()?;
+        // The worker may have stopped while the caller prepared the frame.
         let (reply, mut result_rx) = mpsc::channel();
         commands
             .send(Command::Exchange {
@@ -2280,7 +2295,7 @@ impl CoreNetwork {
             interface,
             config,
             exchange_session: Mutex::new(ExchangeSession::default()),
-            failure: Arc::new(Mutex::new(None)),
+            failure: SessionFailure::default(),
             worker: None,
         })
     }
@@ -2290,9 +2305,9 @@ impl CoreNetwork {
             return Err(PyRuntimeError::new_err("Node already started"));
         }
 
-        // A new start is a new exchange session.
+        // Only a new start clears a terminal failure.
         self.exchange_session = Mutex::new(ExchangeSession::default());
-        self.failure = Arc::new(Mutex::new(None));
+        self.failure = SessionFailure::default();
 
         let (stop_tx, stop_rx) = oneshot::channel();
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -2329,7 +2344,7 @@ impl CoreNetwork {
             Ok(Ok(())) => {
                 self.worker = Some(NetworkWorker {
                     commands: command_tx,
-                    stop_tx,
+                    stop_tx: Mutex::new(Some(stop_tx)),
                     thread: worker,
                 });
 
@@ -2522,12 +2537,9 @@ impl CoreNetwork {
             .exchange_session
             .get_mut()
             .map_err(|_| PyRuntimeError::new_err("Exchange mutex poisoned"))?
-            .state
-            != ExchangeState::Active
+            .closing
         {
-            return Err(PyRuntimeError::new_err(
-                "Exchange session is not active; close and restart the network",
-            ));
+            return Err(PyRuntimeError::new_err("Network is shutting down"));
         }
 
         let commands = self.command_sender()?;
@@ -2559,18 +2571,9 @@ impl CoreNetwork {
                 Ok(())
             }
             Err(err) => {
-                self.exchange_session
-                    .get_mut()
-                    .expect("exchange mutex already checked")
-                    .state = ExchangeState::Failed;
-                if let Some(worker) = &self.worker {
-                    let _ = worker.commands.send(Command::AbortSession {
-                        reason: format!(
-                            "Reconfiguration to epoch {epoch} cancelled \
-                             after timeout or interruption"
-                        ),
-                    });
-                }
+                self.abort_session(format!(
+                    "Reconfiguration to epoch {epoch} failed after submission"
+                ));
                 Err(err)
             }
         }
@@ -2597,7 +2600,7 @@ impl CoreNetwork {
 
         self.validate_message_size(meta.len(), payload_bytes.len())?;
 
-        let mut session = self.lock_exchange()?;
+        let (mut session, commands) = self.lock_exchange()?;
         let exchange_id = session.next_id;
 
         // SAFETY: The exporter is the exact contiguous NumPy view.
@@ -2608,8 +2611,13 @@ impl CoreNetwork {
 
         let deadline = Self::exchange_deadline(duration)?;
 
-        let result =
-            self.exchange_encoded(py, exchange_id, ExchangeData::Broadcast(frame), deadline);
+        let result = self.exchange_encoded(
+            py,
+            commands,
+            exchange_id,
+            ExchangeData::Broadcast(frame),
+            deadline,
+        );
 
         self.finish_exchange(&mut session, exchange_id, result)
     }
@@ -2625,12 +2633,12 @@ impl CoreNetwork {
     ) -> PyResult<HashMap<String, Py<PyMemoryView>>> {
         let duration = Self::exchange_duration(timeout)?;
 
-        if let Some(expected) = &self.neighbors {
-            if states.len() != expected.len() {
-                return Err(PyValueError::new_err(
-                    "Neighborwise states must match configured neighbors",
-                ));
-            }
+        if let Some(expected) = &self.neighbors
+            && states.len() != expected.len()
+        {
+            return Err(PyValueError::new_err(
+                "Neighborwise states must match configured neighbors",
+            ));
         }
 
         // Validate every neighbor's input before checking the network session.
@@ -2674,7 +2682,7 @@ impl CoreNetwork {
             prepared.push((peer_id, meta_obj, payload_obj, payload));
         }
 
-        let mut session = self.lock_exchange()?;
+        let (mut session, commands) = self.lock_exchange()?;
         let exchange_id = session.next_id;
 
         let mut frames = HashMap::with_capacity(prepared.len());
@@ -2705,6 +2713,7 @@ impl CoreNetwork {
 
         let result = self.exchange_encoded(
             py,
+            commands,
             exchange_id,
             ExchangeData::Neighborwise(frames),
             deadline,
@@ -2741,11 +2750,11 @@ impl CoreNetwork {
             return Ok(());
         };
 
-        if session.state == ExchangeState::Failed || self.failure_reason().is_some() {
+        if self.failure.get().is_some() {
             return Ok(());
         }
 
-        session.state = ExchangeState::Closing;
+        session.closing = true;
 
         let (reply, result_rx) = mpsc::channel();
 
@@ -2767,9 +2776,8 @@ impl CoreNetwork {
     /// Unconditional resource cleanup. Does not initiate a FINISH handshake.
     pub fn close(&mut self, py: Python<'_>) -> PyResult<()> {
         if let Some(worker) = self.worker.take() {
+            worker.stop();
             drop(worker.commands);
-
-            let _ = worker.stop_tx.send(());
 
             py.detach(move || worker.thread.join())
                 .map_err(|_| PyRuntimeError::new_err("Network worker panicked"))?;
@@ -2807,14 +2815,14 @@ mod tests {
         .unwrap()
     }
 
-    fn mock_worker(commands: async_mpsc::UnboundedSender<Command>) -> NetworkWorker {
-        let (stop_tx, _stop_rx) = oneshot::channel();
-
-        NetworkWorker {
+    fn mock_worker(commands: CommandSender) -> (NetworkWorker, oneshot::Receiver<()>) {
+        let (stop_tx, stop_rx) = oneshot::channel();
+        let worker = NetworkWorker {
             commands,
-            stop_tx,
+            stop_tx: Mutex::new(Some(stop_tx)),
             thread: thread::spawn(|| {}),
-        }
+        };
+        (worker, stop_rx)
     }
 
     #[test]
@@ -2822,17 +2830,18 @@ mod tests {
         let mut network = core();
         assert!(network.lock_exchange().is_err());
 
-        let (tx, mut rx) = async_mpsc::unbounded_channel();
-        network.worker = Some(mock_worker(tx));
+        let (tx, rx) = async_mpsc::unbounded_channel();
+        let (worker, mut stop_rx) = mock_worker(tx);
+        network.worker = Some(worker);
 
         {
-            let session = network.lock_exchange().unwrap();
+            let (session, _) = network.lock_exchange().unwrap();
             assert_eq!(session.next_id, 0);
             // Local preparation failure does not consume an exchange ID.
         }
 
         {
-            let mut session = network.lock_exchange().unwrap();
+            let (mut session, _) = network.lock_exchange().unwrap();
 
             assert_eq!(session.next_id, 0);
 
@@ -2842,23 +2851,25 @@ mod tests {
         }
 
         {
-            let mut session = network.lock_exchange().unwrap();
+            let (mut session, _) = network.lock_exchange().unwrap();
 
             let result: PyResult<()> = Err(PyRuntimeError::new_err("test failure"));
 
             assert!(network.finish_exchange(&mut session, 1, result).is_err());
 
             assert_eq!(session.next_id, 1);
-            assert_eq!(session.state, ExchangeState::Failed);
+            assert_eq!(
+                network.failure.get().map(String::as_str),
+                Some("Exchange 1 failed after submission")
+            );
         }
 
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(Command::AbortSession { reason })
-                if reason == "Exchange 1 cancelled after timeout or interruption"
-        ));
-
+        assert!(stop_rx.try_recv().is_ok());
+        assert!(rx.is_empty());
         assert!(network.lock_exchange().is_err());
+
+        // Closing after a frontend failure must tolerate an already sent stop.
+        network.worker.as_ref().unwrap().stop();
     }
 
     #[test]
@@ -2866,21 +2877,25 @@ mod tests {
         let mut network = core();
 
         let (tx, _rx) = async_mpsc::unbounded_channel();
-        network.worker = Some(mock_worker(tx));
+        let (worker, _stop_rx) = mock_worker(tx);
+        network.worker = Some(worker);
 
-        network.exchange_session.lock().unwrap().state = ExchangeState::Closing;
+        network.exchange_session.lock().unwrap().closing = true;
         assert!(network.lock_exchange().is_err());
 
-        network.exchange_session.lock().unwrap().state = ExchangeState::Active;
+        network.exchange_session.lock().unwrap().closing = false;
         assert!(network.lock_exchange().is_ok());
 
-        *network.failure.lock().unwrap() = Some("Peer B disconnected".into());
+        let (reply, rx) = mpsc::channel::<Result<(), String>>();
+        fail_request(&network.failure, reply, "Peer B disconnected".into());
+        assert_eq!(rx.recv().unwrap().unwrap_err(), "Peer B disconnected");
+        network.abort_session("Later frontend failure".into());
 
         assert!(network.lock_exchange().is_err());
         assert!(network.command_sender().is_err());
 
         assert_eq!(
-            network.failure_reason().as_deref(),
+            network.failure.get().map(String::as_str),
             Some("Peer B disconnected")
         );
     }
@@ -2983,8 +2998,8 @@ mod tests {
     }
 
     struct RunningNode {
-        commands: async_mpsc::UnboundedSender<Command>,
-        stop: oneshot::Sender<()>,
+        commands: CommandSender,
+        stop_tx: Option<oneshot::Sender<()>>,
         worker: JoinHandle<()>,
         failure: SessionFailure,
     }
@@ -2992,9 +3007,9 @@ mod tests {
     impl RunningNode {
         async fn start(node_id: &str, port: u16, endpoints: HashMap<String, String>) -> Self {
             let (commands, command_rx) = async_mpsc::unbounded_channel();
-            let (stop, stop_rx) = oneshot::channel();
+            let (stop_tx, stop_rx) = oneshot::channel();
             let (ready, ready_rx) = oneshot::channel();
-            let failure = Arc::new(Mutex::new(None));
+            let failure = SessionFailure::default();
             let expected = endpoints.keys().cloned().collect();
             let worker = tokio::spawn(run_network(
                 node_id.into(),
@@ -3017,7 +3032,7 @@ mod tests {
                 .unwrap();
             Self {
                 commands,
-                stop,
+                stop_tx: Some(stop_tx),
                 worker,
                 failure,
             }
@@ -3086,17 +3101,20 @@ mod tests {
                 .expect("worker did not terminate after failure")
                 .unwrap();
             assert!(self.commands.is_closed());
-            self.failure
-                .lock()
-                .unwrap()
-                .clone()
-                .expect("missing failure reason")
+            self.failure.get().expect("missing failure reason").clone()
+        }
+
+        fn abort(&mut self, reason: &str) {
+            self.failure.set(reason.into()).unwrap();
+            self.stop_tx.take().unwrap().send(()).unwrap();
         }
 
         async fn stop(self) {
-            let _ = self.stop.send(());
+            if let Some(tx) = self.stop_tx {
+                let _ = tx.send(());
+            }
             timeout(TEST_TIMEOUT, self.worker).await.unwrap().unwrap();
-            assert!(self.failure.lock().unwrap().is_none());
+            assert!(self.failure.get().is_none());
         }
     }
 
@@ -3187,13 +3205,7 @@ mod tests {
             message::Message::Data { exchange_id: 0, .. }
         ));
         let reason = "Exchange 0 aborted";
-        assert!(
-            node.commands
-                .send(Command::AbortSession {
-                    reason: reason.into(),
-                })
-                .is_ok()
-        );
+        node.abort(reason);
         assert_eq!(reply_value(rx).await.unwrap_err(), reason);
         assert_eq!(node.wait_failure().await, reason);
     }
@@ -3210,13 +3222,7 @@ mod tests {
         send_remote(&mut b, message::encode_state(0, b"", b"remote").unwrap()).await;
         assert!(reply_value(rx).await.is_ok());
         let reason = "Exchange 0 aborted";
-        assert!(
-            node.commands
-                .send(Command::AbortSession {
-                    reason: reason.into(),
-                })
-                .is_ok()
-        );
+        node.abort(reason);
         assert_eq!(node.wait_failure().await, reason);
     }
 
