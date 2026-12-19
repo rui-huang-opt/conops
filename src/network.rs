@@ -441,6 +441,7 @@ struct PeerConnections {
     live: HashMap<PeerIndex, PeerConnection>,
     layout: Arc<PeerLayout>,
     fixed: bool,
+    first_boundary_peer: Option<PeerIndex>,
 }
 
 impl PeerConnections {
@@ -466,6 +467,7 @@ impl PeerConnections {
             live: HashMap::new(),
             layout,
             fixed: expected.is_some(),
+            first_boundary_peer: None,
         }
     }
 
@@ -590,6 +592,7 @@ struct DrainRequest {
     deadline: Option<Instant>,
     next_id: u64,
     purpose: DrainPurpose,
+    remaining: usize,
     reply: mpsc::Sender<Result<(), String>>,
 }
 
@@ -956,19 +959,17 @@ fn prepare_exchange(
     peers: &PeerConnections,
     exchange: &mut ExchangeContext,
 ) -> Result<Batch, String> {
-    if exchange.pending.is_some() {
-        return Err("Another exchange is in progress".into());
-    }
+    const NEIGHBORWISE_MISMATCH: &str = "Neighborwise states must match connected peers";
+
+    // lock_exchange serializes submissions and rejects exhausted IDs.
+    debug_assert!(exchange.pending.is_none());
+    debug_assert_ne!(exchange_id, u64::MAX);
 
     let next_exchange_id = exchange.next_id;
     if exchange_id != next_exchange_id {
         return Err(format!(
             "Unexpected exchange ID: expected {next_exchange_id}, got {exchange_id}"
         ));
-    }
-
-    if exchange_id == u64::MAX {
-        return Err("Exchange ID exhausted".into());
     }
 
     if let Some(expected) = neighbors {
@@ -979,11 +980,7 @@ fn prepare_exchange(
         return Err("Connections are still being established".into());
     }
 
-    if let Some((&index, _)) = peers
-        .live
-        .iter()
-        .find(|(_, peer)| peer.received_boundary.is_some())
-    {
+    if let Some(index) = peers.first_boundary_peer {
         return Err(format!(
             "Peer {} has finished its exchange epoch",
             peers.ids[index]
@@ -991,9 +988,23 @@ fn prepare_exchange(
     }
 
     if let ExchangeData::Neighborwise(frames) = data
-        && (frames.len() != peers.live.len() || frames.keys().any(|id| !peers.contains_id(id)))
+        && frames.len() != peers.live.len()
     {
-        return Err("Neighborwise states must match connected peers".into());
+        return Err(NEIGHBORWISE_MISMATCH.into());
+    }
+
+    // Resolve every frame and reserve every queue slot before sending any DATA.
+    let mut permits = Vec::with_capacity(peers.live.len());
+
+    for (&index, peer) in &peers.live {
+        let peer_id = &peers.ids[index];
+        let frame = data.for_peer(peer_id).ok_or(NEIGHBORWISE_MISMATCH)?;
+        let permit = peer
+            .sender
+            .try_reserve()
+            .map_err(|err| format!("Cannot queue message to {peer_id}: {err}"))?;
+
+        permits.push((permit, frame));
     }
 
     let mut batch = Batch::new(
@@ -1002,28 +1013,12 @@ fn prepare_exchange(
         std::mem::take(&mut exchange.recycled_slots),
     );
 
-    exchange.early.check_batch(&batch).map_err(str::to_owned)?;
-
-    // Reserve every outbound slot before submitting DATA.
-    let mut permits = Vec::with_capacity(peers.live.len());
-
-    for (&index, peer) in &peers.live {
-        let permit = peer
-            .sender
-            .try_reserve()
-            .map_err(|err| format!("Cannot queue message to {}: {err}", peers.ids[index]))?;
-
-        permits.push((index, permit));
-    }
-
     exchange
         .early
         .fill_batch(&mut batch)
         .map_err(str::to_owned)?;
 
-    for (index, permit) in permits {
-        let frame = data.for_peer(&peers.ids[index]).expect("checked peers");
-
+    for (permit, frame) in permits {
         permit.send(Outbound::Data(frame.clone()));
     }
 
@@ -1031,15 +1026,12 @@ fn prepare_exchange(
 }
 
 fn complete_exchange(exchange: &mut ExchangeContext) -> Result<(), String> {
-    if !exchange
+    let Some(active) = exchange
         .pending
-        .as_ref()
-        .is_some_and(|active| active.batch.is_complete())
-    {
+        .take_if(|active| active.batch.is_complete())
+    else {
         return Ok(());
-    }
-
-    let active = exchange.pending.take().expect("checked pending exchange");
+    };
 
     debug_assert_eq!(active.batch.exchange_id(), exchange.next_id);
 
@@ -1093,26 +1085,6 @@ fn queue_boundary(
     Ok(())
 }
 
-fn drain_complete(drain: &DrainRequest, peers: &PeerConnections) -> Result<bool, String> {
-    let mut complete = true;
-
-    for (&index, peer) in &peers.live {
-        let peer_id = &peers.ids[index];
-        let expected = drain.purpose.boundary(peer_id, drain.next_id);
-
-        if peer
-            .received_boundary
-            .is_some_and(|received| received != expected)
-        {
-            return Err(format!("Epoch boundary mismatch with {peer_id}"));
-        }
-
-        complete &= peer.boundary_sent && peer.received_boundary == Some(expected);
-    }
-
-    Ok(complete)
-}
-
 fn try_complete_configuration(
     phase: &mut NetworkPhase,
     peers: &PeerConnections,
@@ -1150,7 +1122,7 @@ fn handle_peer_event(
     peers: &mut PeerConnections,
     exchange: &mut ExchangeContext,
     epoch: u64,
-    quiescing: bool,
+    draining: Option<&mut DrainRequest>,
 ) -> Result<(), String> {
     let peer = match &event {
         PeerEvent::Data { peer, .. }
@@ -1169,13 +1141,12 @@ fn handle_peer_event(
         PeerEvent::Data {
             exchange_id, data, ..
         } => {
-            if quiescing {
+            if draining.is_some() {
                 return Err(format!("Received DATA from {peer_id} during shutdown"));
             }
 
-            if connection.received_boundary.is_some() {
-                return Err(format!("Received DATA from {peer_id} after epoch boundary"));
-            }
+            // read_peer exits after emitting a boundary for this epoch.
+            debug_assert!(connection.received_boundary.is_none());
 
             if exchange_id != connection.next_recv_id {
                 return Err(format!(
@@ -1266,17 +1237,32 @@ fn handle_peer_event(
                 ));
             }
 
+            // Boundaries received before draining are checked by queue_boundary.
+            if let Some(request) = draining {
+                if boundary != request.purpose.boundary(peer_id, request.next_id) {
+                    return Err(format!("Epoch boundary mismatch with {peer_id}"));
+                }
+
+                if connection.boundary_sent {
+                    request.remaining -= 1;
+                }
+            }
+
             connection.received_boundary = Some(boundary);
+            peers.first_boundary_peer.get_or_insert(peer);
         }
 
         PeerEvent::BoundarySent { .. } => {
-            if !quiescing || connection.boundary_sent {
+            let Some(request) = draining.filter(|_| !connection.boundary_sent) else {
                 return Err(format!(
                     "Unexpected epoch boundary completion for {peer_id}"
                 ));
-            }
+            };
 
             connection.boundary_sent = true;
+            if connection.received_boundary.is_some() {
+                request.remaining -= 1;
+            }
         }
 
         PeerEvent::Closed { reason, .. } => {
@@ -1592,6 +1578,7 @@ async fn run_network(
                                     deadline: Some(deadline),
                                     next_id: exchange.next_id,
                                     purpose: DrainPurpose::Shutdown,
+                                    remaining: peers.live.len(),
                                     reply,
                                 });
                             }
@@ -1641,6 +1628,7 @@ async fn run_network(
                             deadline,
                             next_id: exchange.next_id,
                             purpose,
+                            remaining: peers.live.len(),
                             reply,
                         });
                     }
@@ -1754,15 +1742,22 @@ async fn run_network(
             }
 
             NetworkEvent::Peer(peer_event) => {
-                let quiescing = matches!(phase, NetworkPhase::Draining(_));
+                let mut draining = match &mut phase {
+                    NetworkPhase::Draining(request) => Some(request),
+                    _ => None,
+                };
                 let Some(peer_event) = peer_event else {
                     let _ = failure.set("Peer event channel stopped".into());
                     break 'network;
                 };
 
-                if let Err(reason) =
-                    handle_peer_event(peer_event, &mut peers, &mut exchange, epoch, quiescing)
-                {
+                if let Err(reason) = handle_peer_event(
+                    peer_event,
+                    &mut peers,
+                    &mut exchange,
+                    epoch,
+                    draining.as_deref_mut(),
+                ) {
                     let _ = failure.set(reason);
                     break 'network;
                 }
@@ -1773,9 +1768,13 @@ async fn run_network(
                         break;
                     };
 
-                    if let Err(reason) =
-                        handle_peer_event(peer_event, &mut peers, &mut exchange, epoch, quiescing)
-                    {
+                    if let Err(reason) = handle_peer_event(
+                        peer_event,
+                        &mut peers,
+                        &mut exchange,
+                        epoch,
+                        draining.as_deref_mut(),
+                    ) {
                         let _ = failure.set(reason);
                         break 'network;
                     }
@@ -1792,15 +1791,7 @@ async fn run_network(
                 break 'network;
             }
 
-            let complete = match drain_complete(request, &peers) {
-                Ok(complete) => complete,
-                Err(reason) => {
-                    let _ = failure.set(reason);
-                    break 'network;
-                }
-            };
-
-            if complete {
+            if request.remaining == 0 {
                 let NetworkPhase::Draining(request) =
                     std::mem::replace(&mut phase, NetworkPhase::Drained)
                 else {
@@ -2136,7 +2127,7 @@ impl CoreNetwork {
         exchange_id: u64,
         data: ExchangeData,
         deadline: Option<Instant>,
-    ) -> PyResult<HashMap<String, Py<PyMemoryView>>> {
+    ) -> PyResult<Py<PyDict>> {
         // The worker may have stopped while the caller prepared the frame.
         let (reply, mut result_rx) = mpsc::channel();
         commands
@@ -2173,13 +2164,13 @@ impl CoreNetwork {
             }
         };
 
-        let mut received = HashMap::with_capacity(messages.len());
+        let received = PyDict::new(py);
         for (peer_id, payload) in messages {
             let owner = Py::new(py, ReceivedBuffer { data: payload })?;
             let view = PyMemoryView::from(owner.bind(py).as_any())?;
-            received.insert(peer_id, view.unbind());
+            received.set_item(peer_id, view)?;
         }
-        Ok(received)
+        Ok(received.unbind())
     }
 
     // A single worker reply wakes the caller immediately. Short receive timeouts
@@ -2589,7 +2580,7 @@ impl CoreNetwork {
         payload: PyReadonlyArray1<'_, u8>,
         timeout: Option<f64>,
         copy: bool,
-    ) -> PyResult<HashMap<String, Py<PyMemoryView>>> {
+    ) -> PyResult<Py<PyDict>> {
         let duration = Self::exchange_duration(timeout)?;
 
         let meta = meta.as_bytes();
@@ -2630,7 +2621,7 @@ impl CoreNetwork {
         states: &Bound<'_, PyDict>,
         timeout: Option<f64>,
         copy: bool,
-    ) -> PyResult<HashMap<String, Py<PyMemoryView>>> {
+    ) -> PyResult<Py<PyDict>> {
         let duration = Self::exchange_duration(timeout)?;
 
         if let Some(expected) = &self.neighbors
@@ -3285,7 +3276,7 @@ mod tests {
             &mut peers,
             &mut exchange,
             0,
-            false,
+            None,
         )
         .unwrap();
         handle_peer_event(
@@ -3299,7 +3290,7 @@ mod tests {
             &mut peers,
             &mut exchange,
             0,
-            false,
+            None,
         )
         .unwrap();
         assert!(exchange.pending.is_some());
@@ -3313,7 +3304,7 @@ mod tests {
             &mut peers,
             &mut exchange,
             0,
-            false,
+            None,
         )
         .unwrap();
         assert!(exchange.pending.is_none());

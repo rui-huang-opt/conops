@@ -59,15 +59,15 @@ pub struct Batch {
 }
 
 impl Batch {
+    /// Pass a fresh vector or the empty slots returned by Batch::take.
     pub fn new(
         exchange_id: u64,
         layout: Arc<PeerLayout>,
         mut recycled: Vec<Option<Bytes>>,
     ) -> Self {
-        recycled.clear();
-        recycled.resize_with(layout.len(), || None);
-
         let remaining = layout.len();
+        recycled.resize_with(remaining, || None);
+        debug_assert!(recycled.iter().all(Option::is_none));
 
         Self {
             exchange_id,
@@ -79,10 +79,6 @@ impl Batch {
 
     pub fn exchange_id(&self) -> u64 {
         self.exchange_id
-    }
-
-    pub fn expects(&self, peer: PeerIndex) -> bool {
-        self.layout.slot(peer).is_some()
     }
 
     pub fn has_received(&self, peer: PeerIndex) -> bool {
@@ -109,7 +105,7 @@ impl Batch {
     }
 
     /// String keys are materialized only at the Python-facing result boundary.
-    /// The returned slot vector has retained capacity and contains no payloads.
+    /// Taking each payload leaves its slot empty for the next exchange.
     pub fn take(mut self) -> Result<CompletedExchange, Self> {
         if !self.is_complete() {
             return Err(self);
@@ -121,7 +117,6 @@ impl Batch {
                 self.received[slot].take().expect("complete batch"),
             );
         }
-        self.received.clear();
         Ok((result, self.received))
     }
 }
@@ -137,6 +132,8 @@ struct EarlyEntry {
 #[derive(Debug)]
 pub struct EarlyMessages {
     entries: Vec<Option<EarlyEntry>>,
+    // A cached message may have an empty payload.
+    has_messages: bool,
     bytes: usize,
     max_bytes: usize,
 }
@@ -145,6 +142,7 @@ impl EarlyMessages {
     pub fn new(max_bytes: usize) -> Self {
         Self {
             entries: Vec::new(),
+            has_messages: false,
             bytes: 0,
             max_bytes,
         }
@@ -174,50 +172,36 @@ impl EarlyMessages {
         self.reserve_peers(peer + 1);
 
         self.bytes += payload.len();
-
         self.entries[peer] = Some(EarlyEntry {
             exchange_id,
             payload,
         });
+        self.has_messages = true;
 
         Ok(())
     }
 
-    /// Non-destructive validation before moving early DATA.
-    pub fn check_batch(&self, batch: &Batch) -> Result<(), &'static str> {
-        for (peer, entry) in self.entries.iter().enumerate() {
-            if let Some(entry) = entry {
-                if entry.exchange_id != batch.exchange_id() {
-                    return Err("Unexpected early exchange ID");
-                }
-
-                if !batch.expects(peer) {
-                    return Err("Unexpected peer in early message cache");
-                }
-
-                if batch.has_received(peer) {
-                    return Err("Duplicate exchange message");
-                }
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Transactional with respect to validation errors.
-    /// Call only after every outbound permit has been reserved.
+    /// Transfer early DATA after reserving all outbound permits.
+    /// On error, the transfer may be partial. Discard both the cache and the batch.
     pub fn fill_batch(&mut self, batch: &mut Batch) -> Result<(), &'static str> {
-        self.check_batch(batch)?;
+        if !self.has_messages {
+            return Ok(());
+        }
 
         for (peer, slot) in self.entries.iter_mut().enumerate() {
-            if let Some(entry) = slot.take() {
-                self.bytes -= entry.payload.len();
+            let Some(entry) = slot.take() else {
+                continue;
+            };
 
-                batch
-                    .insert(peer, entry.payload)
-                    .expect("validated early message");
+            if entry.exchange_id != batch.exchange_id() {
+                return Err("Unexpected early exchange ID");
             }
+
+            batch.insert(peer, entry.payload)?;
         }
+
+        self.has_messages = false;
+        self.bytes = 0;
 
         Ok(())
     }
@@ -251,8 +235,8 @@ mod tests {
 
         assert_eq!(&r["B"][..], b"first");
         assert_eq!(&r["C"][..], b"second");
-        assert!(slots.is_empty());
-        assert!(slots.capacity() >= 2);
+        assert_eq!(slots.len(), 2);
+        assert!(slots.iter().all(Option::is_none));
     }
 
     #[test]
@@ -298,6 +282,7 @@ mod tests {
 
         // An exact fit must succeed after the rejected insertions.
         assert_eq!(e.insert(0, 7, Bytes::from_static(b"45")), Ok(()));
+        assert!(e.has_messages);
         assert_eq!(e.bytes, 5);
 
         let mut b = Batch::new(0, layout(), Vec::new());
@@ -306,6 +291,7 @@ mod tests {
 
         assert!(b.is_complete());
         assert_eq!(e.bytes, 0);
+        assert!(!e.has_messages);
         assert!(e.entries.iter().all(Option::is_none));
 
         let (r, _) = b.take().unwrap();
@@ -324,6 +310,7 @@ mod tests {
             early.insert(0, peer, Bytes::from_static(b"x")).unwrap();
         }
 
+        assert!(early.has_messages);
         assert_eq!(early.bytes, peers);
         assert!(early.entries.iter().all(Option::is_some));
 
@@ -334,25 +321,15 @@ mod tests {
         early.fill_batch(&mut batch).unwrap();
 
         assert!(batch.is_complete());
+        assert!(!early.has_messages);
         assert_eq!(early.bytes, 0);
         assert!(early.entries.iter().all(Option::is_none));
     }
 
     #[test]
-    fn early_message_exchange_id_must_match_batch() {
-        let mut e = EarlyMessages::new(1024);
-
-        e.insert(1, 2, Bytes::from_static(b"a")).unwrap();
-
-        let mut b = Batch::new(0, layout(), Vec::new());
-
-        assert!(e.check_batch(&b).is_err());
-        assert!(e.fill_batch(&mut b).is_err());
-
-        assert_eq!(e.bytes, 1);
-        assert!(e.entries[2].is_some());
-        assert!(!b.has_received(2));
-
+    fn empty_payload_fills_one_slot() {
+        let mut e = EarlyMessages::new(0);
+        e.insert(1, 2, Bytes::new()).unwrap();
         let mut b = Batch::new(1, layout(), Vec::new());
 
         e.fill_batch(&mut b).unwrap();
@@ -360,29 +337,36 @@ mod tests {
         assert!(b.has_received(2));
         assert!(!b.is_complete());
         assert_eq!(e.bytes, 0);
+        assert!(!e.has_messages);
         assert!(e.entries.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn early_message_exchange_id_must_match_batch() {
+        let mut e = EarlyMessages::new(1024);
+        e.insert(0, 2, Bytes::from_static(b"first")).unwrap();
+        e.insert(1, 7, Bytes::from_static(b"wrong ID")).unwrap();
+        let mut b = Batch::new(0, layout(), Vec::new());
+
+        assert_eq!(e.fill_batch(&mut b), Err("Unexpected early exchange ID"));
+    }
+
+    #[test]
+    fn early_message_from_unexpected_peer_is_rejected() {
+        let mut e = EarlyMessages::new(1024);
+        e.insert(0, 1, Bytes::from_static(b"unknown")).unwrap();
+        let mut b = Batch::new(0, layout(), Vec::new());
+
+        assert_eq!(e.fill_batch(&mut b), Err("Unexpected peer"));
     }
 
     #[test]
     fn early_message_must_not_duplicate_received_data() {
         let mut e = EarlyMessages::new(1024);
-
         e.insert(0, 2, Bytes::from_static(b"early")).unwrap();
-
         let mut b = Batch::new(0, layout(), Vec::new());
-
         b.insert(2, Bytes::from_static(b"received")).unwrap();
 
-        assert!(e.check_batch(&b).is_err());
-        assert!(e.fill_batch(&mut b).is_err());
-
-        assert_eq!(e.bytes, 5);
-        assert!(e.entries[2].is_some());
-
-        b.insert(7, Bytes::from_static(b"other")).unwrap();
-
-        let (r, _) = b.take().unwrap();
-
-        assert_eq!(&r["B"][..], b"received");
+        assert_eq!(e.fill_batch(&mut b), Err("Duplicate exchange message"));
     }
 }
