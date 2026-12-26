@@ -1,5 +1,5 @@
 """
-Boundary tests for ConOps neighborwise_exchange() with automatic exchange IDs.
+Boundary tests for ConOps network communication with automatic exchange IDs.
 
 Uses static loopback endpoints without requiring multicast or mDNS.
 
@@ -9,11 +9,13 @@ Run: python -m pytest -v tests/test_network_edge_cases.py
 import socket
 from concurrent.futures import ProcessPoolExecutor
 from multiprocessing import get_context
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 
 from conops import Network
+from conops.transform import UniformQuantize
 
 NODE_IDS = ("1", "2", "3")
 EXCHANGE_TIMEOUT = 15.0
@@ -195,3 +197,67 @@ def test_exchange_timeout() -> None:
     finally:
         network1.close(timeout=0)
         network2.close(timeout=0)
+
+
+def exchange_with_local_worker(
+    node_id: str,
+    endpoints: dict[str, str],
+) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+    neighbors = {other: 0.5 for other in NODE_IDS if other != node_id}
+    transform = UniformQuantize(dtype="int8")
+
+    network = Network(
+        node_id,
+        neighbors,
+        peer_endpoints=endpoints,
+        transform=transform,
+    )
+
+    state = np.array([0.123, -0.456, 1.0], dtype=np.float64) * int(node_id)
+
+    success = False
+    try:
+        network.start()
+        network.wait_connected(timeout=20)
+
+        with patch.object(transform, "encode", wraps=transform.encode) as encode:
+            local, received = network.exchange_with_local(
+                state,
+                timeout=EXCHANGE_TIMEOUT,
+            )
+
+            # Each state must be encoded exactly once.
+            encode.assert_called_once()
+
+        assert set(received) == set(neighbors)
+
+        # Lossy quantization must produce a reconstructed state.
+        assert local.shape == state.shape
+        assert local.dtype == state.dtype
+        assert not np.array_equal(local, state)
+
+        success = True
+
+    finally:
+        network.close(timeout=5.0 if success else 0.0)
+
+    return local, received
+
+
+def test_exchange_with_local() -> None:
+    """Local reconstruction must match the state received by all neighbors."""
+    ports = available_ports(len(NODE_IDS))
+    endpoints = {node: f"tcp://127.0.0.1:{port}" for node, port in zip(NODE_IDS, ports)}
+
+    ctx = get_context("spawn")
+    with ProcessPoolExecutor(max_workers=len(NODE_IDS), mp_context=ctx) as pool:
+        futures = {
+            node: pool.submit(exchange_with_local_worker, node, endpoints)
+            for node in NODE_IDS
+        }
+        results = {node: future.result(timeout=90) for node, future in futures.items()}
+
+    for node, (local, received) in results.items():
+        for peer in received:
+            _, peer_received = results[peer]
+            np.testing.assert_array_equal(local, peer_received[node])

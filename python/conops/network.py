@@ -327,13 +327,48 @@ class Network:
         A failed submitted exchange invalidates the current session.
         """
         meta, payload = self._prepare(state)
-        incoming = self._core.exchange_array(
-            meta,
-            payload,
-            timeout=timeout,
-            copy=copy,
-        )
+        incoming = self._core.exchange_array(meta, payload, timeout=timeout, copy=copy)
         return {peer_id: self._unpack(data) for peer_id, data in incoming.items()}
+
+    def exchange_with_local(
+        self,
+        state: NDArray,
+        *,
+        timeout: float | None = None,
+        copy: bool = True,
+    ) -> tuple[NDArray, dict[str, NDArray]]:
+        """
+        Exchange a state with all neighbors and return its local reconstruction.
+
+        The local state is decoded from the same encoded payload sent to
+        neighbors, ensuring consistent reconstruction even when the transform
+        uses randomized encoding.
+
+        Parameters
+        ----------
+        state : NDArray
+            The local state to exchange.
+        timeout : float | None, optional
+            Maximum waiting time in seconds. None allows indefinite waiting.
+        copy : bool, optional
+            Whether to copy the outgoing payload into an independent snapshot.
+            The same borrowing restrictions as ``exchange()`` apply.
+
+        Returns
+        -------
+        local : NDArray
+            The locally decoded state.
+        received : dict[str, NDArray]
+            The decoded states received from each neighbor.
+        """
+        meta, payload = self._prepare(state)
+
+        incoming = self._core.exchange_array(meta, payload, timeout=timeout, copy=copy)
+
+        local = self._transform.decode(meta, payload.data)
+        received = {peer_id: self._unpack(frame) for peer_id, frame in incoming.items()}
+
+        return local, received
 
     def neighborwise_exchange(
         self,

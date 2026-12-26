@@ -176,9 +176,10 @@ The following sections describe the behavior of the Rust-backed `Network`.
 
 ### Exchange Ordering
 
-`Network` provides four main communication operations:
+`Network` provides the following communication operations:
 
 - `exchange()` — exchange the same state with all neighbors.
+- `exchange_with_local()` — exchange the same state with all neighbors and also return its local reconstruction.
 - `neighborwise_exchange()` — exchange distinct states with individual neighbors.
 - `laplacian()` — compute the local graph Laplacian operation.
 - `weighted_mix()` — compute the weighted combination of local and neighboring states.
@@ -186,6 +187,16 @@ The following sections describe the behavior of the Rust-backed `Network`.
 Exchange IDs are assigned automatically. No explicit `key` argument is required or supported.
 
 Within each topology epoch, exchange IDs start at zero. Each completed exchange advances the internal exchange ID. Participating neighbors must use the same epoch and perform compatible exchanges in the same logical order.
+
+### Local Reconstruction
+
+`exchange_with_local()` returns both the locally reconstructed state and the same neighbor dictionary as `exchange()`.
+
+```python
+local, received = network.exchange_with_local(x, timeout=30)
+```
+
+ConOps decodes `local` from the exact payload sent to neighbors. This lets compression and error-feedback algorithms reuse the same encoding even when the encoder is randomized. No second encoding or extra communication round is needed.
 
 ### Dynamic Topology
 
@@ -227,7 +238,7 @@ Established connection failures, protocol errors, and failed submitted exchanges
 
 Local input validation errors before submission do not consume exchange IDs or invalidate the session.
 
-All four communication operations support an optional `timeout` parameter:
+All of these operations support an optional `timeout` parameter:
 
 ```python
 received = network.exchange(x, timeout=30)
@@ -239,7 +250,7 @@ After a session failure, the application must coordinate a new communication ses
 
 ### Copy Behavior
 
-All four communication operations support an optional `copy` parameter.
+All of these operations support an optional `copy` parameter.
 
 By default, `copy=True` creates an independent snapshot of the outgoing payload for transmission.
 

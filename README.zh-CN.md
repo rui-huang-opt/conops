@@ -176,9 +176,10 @@ network = Network(
 
 ### 交换顺序
 
-`Network` 提供四种主要的通信操作：
+`Network` 提供以下通信操作：
 
 - `exchange()` — 与所有邻居交换相同的状态。
+- `exchange_with_local()` — 与所有邻居交换相同的状态，并返回本地重构的状态。
 - `neighborwise_exchange()` — 与各个邻居交换不同的状态。
 - `laplacian()` — 计算局部图 Laplacian 运算。
 - `weighted_mix()` — 计算本地状态与邻居状态的加权组合。
@@ -186,6 +187,16 @@ network = Network(
 交换 ID 由系统自动分配，无需也不支持显式传入 `key`。
 
 在每个拓扑 epoch 内，交换 ID 从零开始，每次完成数据交换后递增。参与通信的邻居必须使用相同的 epoch，并按照相同的逻辑顺序执行相互兼容的交换操作。
+
+### 本地状态重构
+
+`exchange_with_local()` 返回本地重构的状态 `local` 和邻居状态字典 `received`。字典格式与 `exchange()` 的返回值相同。
+
+```python
+local, received = network.exchange_with_local(x, timeout=30)
+```
+
+ConOps 在本地直接解码发给邻居的那份载荷，得到 `local`。即使编码过程包含随机性，压缩通信和误差反馈算法也能复用同一次编码的结果，无需重新编码或额外通信。
 
 ### 动态拓扑
 
@@ -227,7 +238,7 @@ network.reconfigure(
 
 提交交换之前发生的本地输入验证错误不会消耗交换 ID，也不会使会话失效。
 
-上述四种通信操作均支持可选的 `timeout` 参数：
+上述通信操作均支持可选的 `timeout` 参数：
 
 ```python
 received = network.exchange(x, timeout=30)
@@ -239,7 +250,7 @@ received = network.exchange(x, timeout=30)
 
 ### 数据复制行为
 
-上述四种通信操作均支持可选的 `copy` 参数。
+上述通信操作均支持可选的 `copy` 参数。
 
 默认的 `copy=True` 会为待发送载荷创建一份独立的快照，用于数据传输。
 
