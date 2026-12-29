@@ -33,6 +33,28 @@ def _parse_tcp_endpoint(endpoint: str) -> tuple[str, int]:
     return f"{host}:{port}", port
 
 
+def _prepare(state: NDArray, transform: Transform) -> tuple[bytes, NDArray[np.uint8]]:
+    meta, payload = transform.encode(state)
+    contiguous = np.ascontiguousarray(payload)
+    return meta, contiguous.reshape(-1).view(np.uint8)
+
+
+def _unpack(view: memoryview, transform: Transform) -> NDArray:
+    if len(view) < _META_LENGTH.size:
+        raise ValueError("Invalid state frame: missing metadata length")
+
+    (meta_length,) = _META_LENGTH.unpack_from(view)
+    offset = _META_LENGTH.size + meta_length
+
+    if offset > len(view):
+        raise ValueError("Invalid state frame: truncated metadata")
+
+    meta = bytes(view[_META_LENGTH.size : offset])
+    payload = view[offset:]
+
+    return transform.decode(meta, payload)
+
+
 class Network:
     """Synchronous neighbor exchanges of NumPy arrays over the Rust backend.
 
@@ -52,7 +74,9 @@ class Network:
         With ``peer_endpoints``, the local port is taken from this node's endpoint.
 
     transform : Transform | None, optional
-        Transformation applied to exchanged states. Defaults to ``Identity``.
+        Default transform for exchanged states. Defaults to ``Identity()``.
+        Pass a transform to an exchange method to override it for that
+        call only. Passing ``None`` uses the network default.
 
     peer_endpoints : Mapping[str, str] | None, optional
         TCP endpoints for this node and every neighbor, e.g.
@@ -84,7 +108,8 @@ class Network:
     ``max_early_bytes`` must be at least ``max_message_size``.
 
     Exchange IDs are generated internally by Rust. Neighboring nodes must
-    perform compatible exchanges in the same logical order.
+    perform exchanges in the same logical order and use compatible
+    transforms for each exchange. Transforms are not negotiated.
 
     Connection attempts are retried while configuring a topology. The peer
     set remains fixed during each epoch. A coordinated call to
@@ -288,33 +313,19 @@ class Network:
 
         return local_port, addresses
 
-    def _prepare(self, state: NDArray) -> tuple[bytes, NDArray[np.uint8]]:
-        meta, payload = self._transform.encode(state)
-        contiguous = np.ascontiguousarray(payload)
-        return meta, contiguous.reshape(-1).view(np.uint8)
-
-    def _unpack(self, frame: bytes | memoryview) -> NDArray:
-        view = memoryview(frame)
-        if len(view) < _META_LENGTH.size:
-            raise ValueError("Invalid state frame: missing metadata length")
-        (meta_length,) = _META_LENGTH.unpack_from(view)
-        offset = _META_LENGTH.size + meta_length
-        if offset > len(view):
-            raise ValueError("Invalid state frame: truncated metadata")
-
-        meta = bytes(view[_META_LENGTH.size : offset])
-        payload = view[offset:]
-        return self._transform.decode(meta, payload)
-
     def exchange(
         self,
         state: NDArray,
         *,
+        transform: Transform | None = None,
         timeout: float | None = None,
         copy: bool = True,
     ) -> dict[str, NDArray]:
         """
         Exchange ``state`` with all fixed neighbors.
+
+        ``transform`` overrides the network default for encoding and decoding
+        this exchange only. Pass ``Identity()`` to bypass a default transform.
 
         ``copy=False`` borrows the prepared NumPy payload instead of creating
         an independent Rust send snapshot. The submitted storage must not be
@@ -326,14 +337,16 @@ class Network:
 
         A failed submitted exchange invalidates the current session.
         """
-        meta, payload = self._prepare(state)
+        transform = self._transform if transform is None else transform
+        meta, payload = _prepare(state, transform)
         incoming = self._core.exchange_array(meta, payload, timeout=timeout, copy=copy)
-        return {peer_id: self._unpack(data) for peer_id, data in incoming.items()}
+        return {nbr: _unpack(frame, transform) for nbr, frame in incoming.items()}
 
     def exchange_with_local(
         self,
         state: NDArray,
         *,
+        transform: Transform | None = None,
         timeout: float | None = None,
         copy: bool = True,
     ) -> tuple[NDArray, dict[str, NDArray]]:
@@ -348,6 +361,9 @@ class Network:
         ----------
         state : NDArray
             The local state to exchange.
+        transform : Transform | None, optional
+            Transform for encoding, local reconstruction and neighbor decoding.
+            ``None`` uses the network default.
         timeout : float | None, optional
             Maximum waiting time in seconds. None allows indefinite waiting.
         copy : bool, optional
@@ -361,12 +377,13 @@ class Network:
         received : dict[str, NDArray]
             The decoded states received from each neighbor.
         """
-        meta, payload = self._prepare(state)
+        transform = self._transform if transform is None else transform
+        meta, payload = _prepare(state, transform)
 
         incoming = self._core.exchange_array(meta, payload, timeout=timeout, copy=copy)
 
-        local = self._transform.decode(meta, payload.data)
-        received = {peer_id: self._unpack(frame) for peer_id, frame in incoming.items()}
+        local = transform.decode(meta, payload.data)
+        received = {nbr: _unpack(frame, transform) for nbr, frame in incoming.items()}
 
         return local, received
 
@@ -374,11 +391,15 @@ class Network:
         self,
         state_map: Mapping[str, NDArray],
         *,
+        transform: Transform | None = None,
         timeout: float | None = None,
         copy: bool = True,
     ) -> dict[str, NDArray]:
         """
         Exchange a different state with each neighbor.
+
+        ``transform`` overrides the network default for this exchange. All
+        neighbors share one instance. Its state is not isolated per peer.
 
         With ``copy=False``, the Rust sender borrows each prepared NumPy
         payload instead of copying it into an owned frame. The submitted
@@ -401,40 +422,51 @@ class Network:
                 f"missing={sorted(missing)}, extra={sorted(extra)}"
             )
 
-        prepared = {
-            peer_id: self._prepare(state_map[peer_id]) for peer_id in self._neighbors
-        }
+        transform = self._transform if transform is None else transform
+        prepared = {nbr: _prepare(state_map[nbr], transform) for nbr in self._neighbors}
         incoming = self._core.neighborwise_exchange_array(
             states=prepared,
             timeout=timeout,
             copy=copy,
         )
-        return {peer_id: self._unpack(data) for peer_id, data in incoming.items()}
+        return {nbr: _unpack(frame, transform) for nbr, frame in incoming.items()}
 
     def laplacian(
         self,
         state: NDArray,
         *,
+        transform: Transform | None = None,
         timeout: float | None = None,
         copy: bool = True,
     ) -> NDArray:
-        """Compute degree * state - sum(neighbor states)."""
-        received = self.exchange(state, timeout=timeout, copy=copy)
+        """
+        Compute degree * state - sum(neighbor states).
+
+        ``transform`` overrides the network default for this exchange.
+        The local term uses the original ``state``.
+        """
+        received = self.exchange(state, transform=transform, timeout=timeout, copy=copy)
         result = len(self._neighbors) * state
-        for peer_id in self._neighbors:
-            result -= received[peer_id]
+        for nbr in self._neighbors:
+            result -= received[nbr]
         return result
 
     def weighted_mix(
         self,
         state: NDArray,
         *,
+        transform: Transform | None = None,
         timeout: float | None = None,
         copy: bool = True,
     ) -> NDArray:
-        """Compute (1 - sum(weights)) * state + sum(weight * neighbor state)."""
-        received = self.exchange(state, timeout=timeout, copy=copy)
+        """
+        Compute (1 - sum(weights)) * state + sum(weight * neighbor state).
+
+        ``transform`` overrides the network default for this exchange.
+        The local term uses the original ``state``.
+        """
+        received = self.exchange(state, transform=transform, timeout=timeout, copy=copy)
         result = (1.0 - sum(self._neighbors.values())) * state
-        for peer_id, weight in self._neighbors.items():
-            result += weight * received[peer_id]
+        for nbr, weight in self._neighbors.items():
+            result += weight * received[nbr]
         return result

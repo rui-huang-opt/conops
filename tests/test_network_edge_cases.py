@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 
 from conops import Network
-from conops.transform import UniformQuantize
+from conops.transform import Identity, UniformQuantize
 
 NODE_IDS = ("1", "2", "3")
 EXCHANGE_TIMEOUT = 15.0
@@ -213,7 +213,11 @@ def exchange_with_local_worker(
         transform=transform,
     )
 
-    state = np.array([0.123, -0.456, 1.0], dtype=np.float64) * int(node_id)
+    states = {
+        node: np.array([0.123, -0.456, 1.0], dtype=np.float64) * int(node)
+        for node in NODE_IDS
+    }
+    state = states[node_id]
 
     success = False
     try:
@@ -236,6 +240,27 @@ def exchange_with_local_worker(
         assert local.dtype == state.dtype
         assert not np.array_equal(local, state)
 
+        # Override the default transform for a single exchange.
+        original, incoming = network.exchange_with_local(
+            state,
+            transform=Identity(),
+            timeout=EXCHANGE_TIMEOUT,
+        )
+
+        np.testing.assert_array_equal(original, state)
+        for nbr in neighbors:
+            np.testing.assert_array_equal(incoming[nbr], states[nbr])
+
+        # The default transform must remain unchanged.
+        restored, incoming = network.exchange_with_local(
+            state,
+            timeout=EXCHANGE_TIMEOUT,
+        )
+
+        np.testing.assert_array_equal(restored, local)
+        for nbr in neighbors:
+            np.testing.assert_array_equal(incoming[nbr], received[nbr])
+
         success = True
 
     finally:
@@ -245,7 +270,7 @@ def exchange_with_local_worker(
 
 
 def test_exchange_with_local() -> None:
-    """Local reconstruction must match the state received by all neighbors."""
+    """Verify local reconstruction and per-call transform overrides."""
     ports = available_ports(len(NODE_IDS))
     endpoints = {node: f"tcp://127.0.0.1:{port}" for node, port in zip(NODE_IDS, ports)}
 
@@ -258,6 +283,6 @@ def test_exchange_with_local() -> None:
         results = {node: future.result(timeout=90) for node, future in futures.items()}
 
     for node, (local, received) in results.items():
-        for peer in received:
-            _, peer_received = results[peer]
+        for nbr in received:
+            _, peer_received = results[nbr]
             np.testing.assert_array_equal(local, peer_received[node])
