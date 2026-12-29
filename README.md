@@ -41,7 +41,7 @@ In a five-node ring, node 1 exchanges data only with nodes 2 and 5. `graph["1"]`
 For a connected undirected graph, a standard Laplacian consensus iteration is
 
 $$
-x(k+1) = x(k) - \alpha Lx(k),
+x(k+1) = x(k) - \alpha Lx(k).
 $$
 
 Here $L$ is the unweighted graph Laplacian. With $\alpha=0.45$ on this ring, the nodes converge to the average of their initial states.
@@ -66,9 +66,9 @@ x = rng.uniform(-100.0, 100.0, 3)
 
 try:
     network.start()
-    network.wait_connected(timeout=30)
+    network.wait_connected()
     for k in range(50):
-        x = x - 0.45 * network.laplacian(x, timeout=30)
+        x = x - 0.45 * network.laplacian(x)
 finally:
     network.close()
 
@@ -85,6 +85,8 @@ wait
 ```
 
 The five printed vectors should be nearly identical. Discovery uses UDP multicast by default. If multicast is unavailable, configure [static TCP endpoints](docs/network.md#static-endpoints).
+
+By default, `wait_connected()`, exchanges and `reconfigure()` can wait indefinitely. To limit the wait, see [Timeouts and failures](docs/network.md#timeouts-and-failures).
 
 ![Laplacian consensus](docs/images/consensus.png)
 
@@ -108,23 +110,23 @@ All five methods accept a per-call `transform`. For example, use the following c
 from conops.transform import UniformQuantize
 
 q8 = UniformQuantize(dtype="int8")
-local, received = network.exchange_with_local(x, transform=q8, timeout=30)
-received = network.exchange(x, timeout=30)
+local, received = network.exchange_with_local(x, transform=q8)
+received = network.exchange(x)
 ```
 
 ## Dynamic Topology
 
-To switch the ring to a chain after ten exchanges, insert this block inside the loop, before the Laplacian update. All nodes must switch at the same exchange boundary with the same increasing epoch.
+To switch the ring to a chain after ten exchanges, insert this block inside the loop, before the Laplacian update. All nodes must switch at the same exchange boundary with the same target epoch, greater than the current one.
 
 ```python
 if k == 10:
     chain = Graph(nodes, edges[:-1])
-    network.reconfigure(chain[node_id], epoch=1, timeout=30)
+    network.reconfigure(chain[node_id], epoch=1)
 ```
 
 ## Documentation
 
 - [Network](docs/network.md) covers connections, exchange ordering, topology changes, failures, and buffer ownership.
-- [Data transforms](docs/transforms.md) covers quantization, noise, and custom transforms.
+- [Data transform guide](docs/transforms.md) covers quantization, noise, and custom transforms.
 - [Architecture](docs/architecture.md) describes the Rust backend and wire protocol.
-- [Examples](examples/) contains complete programs.
+- Browse [complete examples](examples/) for more experiments.

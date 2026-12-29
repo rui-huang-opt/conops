@@ -66,9 +66,9 @@ x = rng.uniform(-100.0, 100.0, 3)
 
 try:
     network.start()
-    network.wait_connected(timeout=30)
+    network.wait_connected()
     for k in range(50):
-        x = x - 0.45 * network.laplacian(x, timeout=30)
+        x = x - 0.45 * network.laplacian(x)
 finally:
     network.close()
 
@@ -85,6 +85,8 @@ wait
 ```
 
 五个进程打印的向量应几乎相同。默认通过 UDP 组播发现邻居。若环境不支持组播，可配置[静态 TCP 端点](docs/network.md#static-endpoints)。
+
+默认情况下，`wait_connected()`、数据交换和 `reconfigure()` 都可能无限等待。如需限制等待时间，请参阅[超时与故障处理](docs/network.md#timeouts-and-failures)。
 
 ![Laplacian 一致性](docs/images/consensus.png)
 
@@ -108,8 +110,8 @@ wait
 from conops.transform import UniformQuantize
 
 q8 = UniformQuantize(dtype="int8")
-local, received = network.exchange_with_local(x, transform=q8, timeout=30)
-received = network.exchange(x, timeout=30)
+local, received = network.exchange_with_local(x, transform=q8)
+received = network.exchange(x)
 ```
 
 ## 动态拓扑
@@ -119,7 +121,7 @@ received = network.exchange(x, timeout=30)
 ```python
 if k == 10:
     chain = Graph(nodes, edges[:-1])
-    network.reconfigure(chain[node_id], epoch=1, timeout=30)
+    network.reconfigure(chain[node_id], epoch=1)
 ```
 
 ## 更多文档
