@@ -4,8 +4,17 @@ from logging import getLogger
 from typing import KeysView, Mapping
 from urllib.parse import urlsplit
 
-import pyre
-import zmq
+try:
+    import pyre
+    import zmq
+except ModuleNotFoundError as exc:
+    if exc.name not in {"pyre", "zmq"}:
+        raise
+    raise ImportError(
+        "Legacy communication requires optional dependencies. "
+        "Install ConOps with the 'legacy' extra."
+    ) from exc
+
 import numpy as np
 from numpy.typing import NDArray
 

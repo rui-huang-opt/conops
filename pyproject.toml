@@ -5,20 +5,19 @@ build-backend = "maturin"
 
 [project]
 name = "conops"
-version = "0.10.0"
+version = "0.10.1"
 description = "A Python and Rust package for distributed consensus and optimization."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 authors = [{ name = "Rui Huang", email = "ruihuang0421@gmail.com" }]
-dependencies = [
-    "numpy>=2.2.6",
-    "pyzmq>=27.0.0",
-    "msgspec>=0.21.1",
-    "zeromq-pyre @ https://github.com/zeromq/pyre/archive/master.zip",
-]
+dependencies = ["numpy>=2.2.6", "msgspec>=0.21.1"]
 
 [project.optional-dependencies]
+legacy = [
+    "pyzmq>=27.0.0",
+    "zeromq-pyre @ https://github.com/zeromq/pyre/archive/master.zip",
+]
 examples = ["matplotlib>=3.10.3"]
 test = ["pytest>=8.0"]
 

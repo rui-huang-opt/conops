@@ -22,6 +22,24 @@ pip install git+https://github.com/rui-huang-opt/conops.git
 
 本地开发时，在克隆的仓库根目录运行 `pip install -e .`。已安装 Rust 和 Maturin 时，可用 `maturin develop --release` 构建优化版本。
 
+### 可选依赖
+
+从 ConOps 0.10.1 起，默认安装包含 `conops.legacy` 源码，但不再自动安装 `pyzmq` 和 `zeromq-pyre`。使用旧版 Python/ZeroMQ 后端或运行对比两个后端的基准测试时，请安装 `legacy` 可选依赖。
+
+在仓库根目录执行以下命令。
+
+```bash
+pip install -e ".[legacy]"
+```
+
+如需同时安装两个后端、示例和测试所需的依赖，可直接执行以下命令。
+
+```bash
+pip install -e ".[legacy,examples,test]"
+```
+
+通过 wheel 或 GitHub 安装旧版依赖的方式见[旧版接口指南](docs/network.md#legacy-api)。
+
 ## 图拓扑
 
 `Graph` 描述无权、无向的通信拓扑。在下面的五节点环形图中，`graph["1"]` 返回邻居 ID 元组 `("2", "5")`。应用程序可以独立调整[聚合权重](docs/network.md#weighted-aggregation)，无需重建连接。
@@ -117,7 +135,7 @@ if k == 10:
 
 ## 旧项目迁移
 
-原先使用 Python/ZeroMQ 的项目可从同一模块导入带权图和旧版网络。
+原先使用 Python/ZeroMQ 的项目安装 `legacy` 可选依赖后，可从同一模块导入带权图和旧版网络。
 
 ```python
 from conops.legacy import Graph, Network

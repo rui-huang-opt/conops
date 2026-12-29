@@ -21,7 +21,6 @@ import numpy as np
 import pytest
 
 from conops import Network
-from conops.legacy import Network as LegacyNetwork
 
 NODES = ["1", "2", "3"]
 NEIGHBORS = {"1": {"2": 0.5}, "2": {"1": 0.5, "3": 0.5}, "3": {"2": 0.5}}
@@ -77,6 +76,8 @@ def run_node(backend: str, node_id: str, endpoints: dict[str, str]) -> bool:
         return True
 
     if backend == "Legacy":
+        from conops.legacy import Network as LegacyNetwork
+
         network = LegacyNetwork(
             node_id=node_id,
             neighbors=neighbors,
@@ -123,6 +124,8 @@ def test_rust_close_after_exchange() -> None:
 
 
 def test_legacy_close_after_exchange() -> None:
+    pytest.importorskip("zmq")
+    pytest.importorskip("pyre")
     run_processes("Legacy")
 
 

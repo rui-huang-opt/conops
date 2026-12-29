@@ -22,6 +22,24 @@ pip install git+https://github.com/rui-huang-opt/conops.git
 
 For development, run `pip install -e .` in a local clone. With Rust and Maturin installed, use `maturin develop --release` for an optimized build.
 
+### Optional dependencies
+
+Starting with ConOps 0.10.1, the default installation includes the `conops.legacy` code but omits `pyzmq` and `zeromq-pyre`. Install the `legacy` extra to run the Python/ZeroMQ backend or compare both backends in benchmarks.
+
+From the repository root, run the following command.
+
+```bash
+pip install -e ".[legacy]"
+```
+
+For development with both backends, examples and tests, use this command instead.
+
+```bash
+pip install -e ".[legacy,examples,test]"
+```
+
+For wheel and GitHub installation options, see the [Legacy API guide](docs/network.md#legacy-api).
+
 ## Graph Topology
 
 `Graph` describes an unweighted, undirected communication topology. In the five-node ring below, `graph["1"]` returns the tuple of neighbor IDs `("2", "5")`. Applications can change [aggregation weights](docs/network.md#weighted-aggregation) without rebuilding connections.
@@ -117,7 +135,7 @@ if k == 10:
 
 ## Migrating existing projects
 
-For Python/ZeroMQ experiments, import the weighted graph and the original network together.
+After installing the `legacy` extra, import the weighted graph and the original Python/ZeroMQ network together.
 
 ```python
 from conops.legacy import Graph, Network

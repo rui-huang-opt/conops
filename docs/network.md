@@ -227,6 +227,32 @@ The application is responsible for checking any stochasticity or symmetry condit
 
 ## Legacy API
 
+### Installation
+
+Starting with ConOps 0.10.1, install the `legacy` extra before importing `conops.legacy`. It adds `pyzmq` and `zeromq-pyre`. The Rust backend works with the default installation. Choose the command that matches your installation source.
+
+**Local checkout** — Run from the repository root.
+
+```bash
+pip install -e ".[legacy]"
+```
+
+**Local wheel** — Replace the example path with the exact filename of your downloaded wheel. Keep the quotes and the `[legacy]` suffix.
+
+```bash
+pip install "./conops-0.10.1-cp310-cp310-manylinux_2_17_x86_64.whl[legacy]"
+```
+
+**GitHub** — Build from the repository with the legacy dependencies enabled.
+
+```bash
+pip install "conops[legacy] @ git+https://github.com/rui-huang-opt/conops.git"
+```
+
+The `zeromq-pyre` dependency is fetched from GitHub, including when you install ConOps from a local wheel. For both backends, examples and tests in a local checkout, use `pip install -e ".[legacy,examples,test]"`.
+
+### Usage
+
 `conops.legacy.Graph` retains weighted neighbor dictionaries and `from_mixing_matrix()`. Its companion `conops.legacy.Network` initializes during construction and uses Pyre discovery or static endpoints with ZeroMQ ROUTER/DEALER sockets.
 
 For a two-node experiment, run this snippet with a distinct `node_id` on each process (`"1"` and `"2"`) and a local NumPy array `x`.
