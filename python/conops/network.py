@@ -1,5 +1,5 @@
 import struct
-from collections.abc import KeysView, Mapping
+from collections.abc import Iterable, Mapping
 from urllib.parse import urlsplit
 
 import numpy as np
@@ -63,8 +63,8 @@ class Network:
     node_id : str
         Unique identifier for this node within the group.
 
-    neighbors : Mapping[str, float]
-        Initial neighbor IDs and their associated weights.
+    neighbors : Iterable[str]
+        Unique neighbor IDs in iteration order. Mappings are rejected.
 
     group_id : str, optional
         Group identifier for UDP discovery. Defaults to ``"default"``.
@@ -124,7 +124,7 @@ class Network:
     def __init__(
         self,
         node_id: str,
-        neighbors: Mapping[str, float],
+        neighbors: Iterable[str],
         *,
         group_id: str = "default",
         port: int = 0,
@@ -136,7 +136,7 @@ class Network:
         epoch: int = 0,
     ) -> None:
         self._node_id = node_id
-        self._neighbors = dict(neighbors)
+        self._neighbors = tuple(neighbors)
         self._transform = transform if transform is not None else Identity()
 
         addresses = None
@@ -167,8 +167,8 @@ class Network:
         return self._node_id
 
     @property
-    def neighbors(self) -> KeysView[str]:
-        return self._neighbors.keys()
+    def neighbors(self) -> tuple[str, ...]:
+        return self._neighbors
 
     @property
     def degree(self) -> int:
@@ -196,7 +196,7 @@ class Network:
 
     def reconfigure(
         self,
-        neighbors: Mapping[str, float],
+        neighbors: Iterable[str],
         *,
         epoch: int,
         peer_endpoints: Mapping[str, str] | None = None,
@@ -210,8 +210,8 @@ class Network:
 
         Parameters
         ----------
-        neighbors : Mapping[str, float]
-            New neighbor IDs and their associated weights.
+        neighbors : Iterable[str]
+            New unique neighbor IDs in iteration order. Mappings are rejected.
 
         epoch : int
             Target topology epoch. Must be explicitly specified and greater
@@ -244,7 +244,7 @@ class Network:
                 "static mode requires peer_endpoints"
             )
 
-        new_neighbors = dict(neighbors)
+        new_neighbors = tuple(neighbors)
         addresses = None
         if peer_endpoints is not None:
             _, addresses = self._resolve_peer_endpoints(
@@ -287,7 +287,7 @@ class Network:
         self,
         peer_endpoints: Mapping[str, str],
         port: int,
-        neighbors: Mapping[str, float],
+        neighbors: tuple[str, ...],
     ) -> tuple[int, dict[str, str]]:
         expected = set(neighbors) | {self._node_id}
         provided = set(peer_endpoints)
@@ -449,24 +449,4 @@ class Network:
         result = len(self._neighbors) * state
         for nbr in self._neighbors:
             result -= received[nbr]
-        return result
-
-    def weighted_mix(
-        self,
-        state: NDArray,
-        *,
-        transform: Transform | None = None,
-        timeout: float | None = None,
-        copy: bool = True,
-    ) -> NDArray:
-        """
-        Compute (1 - sum(weights)) * state + sum(weight * neighbor state).
-
-        ``transform`` overrides the network default for this exchange.
-        The local term uses the original ``state``.
-        """
-        received = self.exchange(state, transform=transform, timeout=timeout, copy=copy)
-        result = (1.0 - sum(self._neighbors.values())) * state
-        for nbr, weight in self._neighbors.items():
-            result += weight * received[nbr]
         return result

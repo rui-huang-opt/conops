@@ -41,8 +41,8 @@ graph_b = Graph(NODES, EDGES_B)
 
 def consensus(
     idx: str,
-    neighbors_a: dict[str, float],
-    neighbors_b: dict[str, float],
+    neighbors_a: tuple[str, ...],
+    neighbors_b: tuple[str, ...],
     n_state: int,
     n_iter: int = N_ITER,
 ) -> npt.NDArray[np.float64]:
@@ -63,7 +63,7 @@ def consensus(
 
         print(
             f"Node {idx} | Epoch {network.epoch} | "
-            f"Neighbors: {list(network.neighbors)}",
+            f"Neighbors: {network.neighbors}",
             flush=True,
         )
 
@@ -75,7 +75,7 @@ def consensus(
 
                 print(
                     f"Node {idx} | Epoch {network.epoch} | "
-                    f"Neighbors: {list(network.neighbors)}",
+                    f"Neighbors: {network.neighbors}",
                     flush=True,
                 )
 

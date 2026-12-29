@@ -4,11 +4,11 @@
 
 **ConOps** lets Python processes exchange NumPy arrays with their neighbors on a graph. Each node runs independently, so you can run a consensus or decentralized optimization algorithm on one machine or across several machines without a central server.
 
-Use **`Network`** for new experiments. Its Rust backend uses TCP for data exchange and supports automatic discovery, per-call transforms, and topology changes. **`LiteNetwork`** keeps the original Python/ZeroMQ implementation available for existing code and earlier experiments.
+Use `conops.Network` for new projects. Its Rust backend supports TCP exchanges, automatic discovery, per-call transforms and topology changes. For earlier Python/ZeroMQ experiments, use [`conops.legacy`](docs/network.md#legacy-api).
 
 ## Installation
 
-ConOps requires Python 3.10 or later. For Linux x86-64 and Python 3.10–3.12, download a compatible wheel from [GitHub Releases](https://github.com/rui-huang-opt/conops/releases). Installing a wheel requires no Rust toolchain.
+ConOps requires Python 3.10 or later. Download a wheel matching your platform and Python version from [GitHub Releases](https://github.com/rui-huang-opt/conops/releases). Installing a wheel requires no Rust toolchain.
 
 ```bash
 pip install ./conops-*.whl
@@ -24,15 +24,7 @@ For development, run `pip install -e .` in a local clone. With Rust and Maturin 
 
 ## Graph Topology
 
-An undirected communication graph is represented by
-
-$$
-\mathcal{G} = (\mathcal{V}, \mathcal{E}),
-$$
-
-where $\mathcal{V}$ is the set of nodes and $\mathcal{E}$ is the set of unordered edges.
-
-In a five-node ring, node 1 exchanges data only with nodes 2 and 5. `graph["1"]` gives the neighbor IDs and weights for that node.
+`Graph` describes an unweighted, undirected communication topology. In the five-node ring below, `graph["1"]` returns the tuple of neighbor IDs `("2", "5")`. Applications can change [aggregation weights](docs/network.md#weighted-aggregation) without rebuilding connections.
 
 ![Ring topology](docs/images/ring_topology.png)
 
@@ -100,11 +92,10 @@ Each call performs one exchange. Neighbors must exchange compatible data in the 
 | `exchange_with_local(x)` | The local reconstruction and the neighbor dictionary |
 | `neighborwise_exchange(state_map)` | A neighbor dictionary after sending a distinct array to each neighbor |
 | `laplacian(x)` | The local graph Laplacian applied to the states |
-| `weighted_mix(x)` | A weighted combination of local and neighbor states |
 
 ## Data Transforms
 
-All five methods accept a per-call `transform`. For example, use the following calls inside a connected session to quantize one exchange and then return to the network default.
+All four methods accept a per-call `transform`. For example, use the following calls inside a connected session to quantize one exchange and then return to the network default.
 
 ```python
 from conops.transform import UniformQuantize
@@ -123,6 +114,16 @@ if k == 10:
     chain = Graph(nodes, edges[:-1])
     network.reconfigure(chain[node_id], epoch=1)
 ```
+
+## Migrating existing projects
+
+For Python/ZeroMQ experiments, import the weighted graph and the original network together.
+
+```python
+from conops.legacy import Graph, Network
+```
+
+To keep using the Rust backend, pass neighbor IDs and apply weights in your application. See the [migration guide](docs/network.md#migration).
 
 ## Documentation
 

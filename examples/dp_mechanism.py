@@ -1,7 +1,4 @@
 import logging
-
-logging.basicConfig(level=logging.INFO)
-
 from concurrent.futures import ProcessPoolExecutor
 
 import matplotlib.pyplot as plt
@@ -12,26 +9,19 @@ import numpy.typing as npt
 from conops import Graph, Network
 from conops.transform import DPMechanism
 
+logging.basicConfig(level=logging.INFO)
+
 N_STATE = 3
 
-L = np.array(
-    [
-        [2, -1, 0, 0, -1],
-        [-1, 2, -1, 0, 0],
-        [0, -1, 2, -1, 0],
-        [0, 0, -1, 2, -1],
-        [-1, 0, 0, -1, 2],
-    ]
-)
-N_NODES = L.shape[0]
-W = np.eye(N_NODES) - L * 0.45
+NODES = ["1", "2", "3", "4", "5"]
+EDGES = [("1", "2"), ("2", "3"), ("3", "4"), ("4", "5"), ("5", "1")]
 
-graph = Graph.from_mixing_matrix(W)
+graph = Graph(NODES, EDGES)
 
 
 def consensus(
     idx: str,
-    neighbors: dict[str, float],
+    neighbors: tuple[str, ...],
     n_state: int,
     n_iter: int = 50,
 ) -> npt.NDArray[np.float64]:
@@ -59,27 +49,24 @@ def consensus(
 
 
 def main() -> None:
-    with ProcessPoolExecutor(max_workers=N_NODES) as executor:
-        tasks = [
-            executor.submit(consensus, str(i + 1), graph[str(i + 1)], N_STATE)
-            for i in range(N_NODES)
-        ]
+    with ProcessPoolExecutor(max_workers=graph.num_nodes) as executor:
+        tasks = [executor.submit(consensus, idx, graph[idx], N_STATE) for idx in NODES]
         node_states = [task.result() for task in tasks]
 
     _, ax = plt.subplots()
 
     colors = ["tab:blue", "tab:orange", "tab:green", "tab:red", "tab:purple"]
 
-    for i in range(N_NODES):
-        states = node_states[i]
+    for i, states in enumerate(node_states):
         for j in range(N_STATE):
             (line,) = ax.plot(states[:, j], color=colors[i])
+
             if j == 0:
-                line.set_label(f"Node {i + 1}")
+                line.set_label(f"Node {NODES[i]}")
 
     ax.set_xlabel("Iteration")
     ax.set_ylabel("State Value")
-    ax.set_title(f"Noisy Gossip Algorithm States for {N_NODES} Nodes")
+    ax.set_title(f"Noisy Gossip Algorithm States for {graph.num_nodes} Nodes")
     ax.legend()
     ax.grid()
 

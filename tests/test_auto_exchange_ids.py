@@ -16,7 +16,7 @@ import numpy as np
 from conops import Network
 
 N_STEPS = 4
-NEIGHBORS = {"1": {"2": 0.5}, "2": {"1": 0.5, "3": 0.5}, "3": {"2": 0.5}}
+NEIGHBORS = {"1": ("2",), "2": ("1", "3"), "3": ("2",)}
 
 
 def run_node(node_id: str, endpoints: dict[str, str]) -> bool:

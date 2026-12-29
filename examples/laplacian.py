@@ -1,7 +1,4 @@
 import logging
-
-logging.basicConfig(level=logging.INFO)
-
 from concurrent.futures import ProcessPoolExecutor
 
 import matplotlib.pyplot as plt
@@ -10,6 +7,8 @@ import numpy.random as npr
 import numpy.typing as npt
 
 from conops import Graph, Network
+
+logging.basicConfig(level=logging.INFO)
 
 N_STATE = 3
 
@@ -21,7 +20,7 @@ graph = Graph(NODES, EDGES)
 
 def consensus(
     idx: str,
-    neighbors: dict[str, float],
+    neighbors: tuple[str, ...],
     n_state: int,
     n_iter: int = 50,
 ) -> npt.NDArray[np.float64]:

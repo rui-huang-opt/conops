@@ -9,12 +9,12 @@ import zmq
 import numpy as np
 from numpy.typing import NDArray
 
-from .transform import Transform, Identity
+from ..transform import Transform, Identity
 
 logger = getLogger(__name__)
 
 
-class LiteNetwork:
+class Network:
     """
     Lightweight synchronous communication interface for state exchange.
 

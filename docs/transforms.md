@@ -6,7 +6,7 @@ A transform controls what a node sends and how the receiver reconstructs an arra
 
 ## Default and per-call transforms
 
-By default, `Network` uses `Identity()`. Set `transform` when constructing the network to change this default. Since ConOps 0.9.3, all five exchange methods accept a keyword-only `transform` override.
+By default, `Network` uses `Identity()`. Set `transform` when constructing the network to change this default. Per-call overrides were introduced in ConOps 0.9.3. The current Rust-backed API supports the keyword-only `transform` argument on `exchange()`, `exchange_with_local()`, `neighborwise_exchange()` and `laplacian()`.
 
 | Argument on a call | Transform used |
 |---|---|
@@ -14,7 +14,7 @@ By default, `Network` uses `Identity()`. Set `transform` when constructing the n
 | `transform=Identity()` | Original precision, even if the default quantizes |
 | `transform=q8` | The supplied instance for this call only |
 
-For example, a model and a gradient tracker can use different precisions on the same TCP connections. The following code assumes `node_id`, `neighbors` and the floating-point arrays `model` and `tracker` are already defined. Every node must exchange the model first and the tracker second.
+For example, a model and a gradient tracker can use different precisions on the same TCP connections. Assume `node_id`, a [communication graph](network.md#graph-and-neighbor-ids) named `graph`, and floating-point arrays `model` and `tracker` are already defined. Every node must exchange the model first and the tracker second.
 
 ```python
 from conops import Network
@@ -22,7 +22,7 @@ from conops.transform import UniformQuantize
 
 q8 = UniformQuantize(dtype="int8")
 q16 = UniformQuantize(dtype="int16")
-network = Network(node_id, neighbors, transform=q16)
+network = Network(node_id, graph[node_id], transform=q16)
 
 try:
     network.start()
@@ -98,7 +98,7 @@ estimate = estimate + local_delta
 
 Re-encoding `delta` could sample a different increment. Use `peer_deltas` to update neighbor estimates according to your algorithm. The network does not maintain those estimates.
 
-`laplacian()` and `weighted_mix()` use the original local state in their arithmetic. If the local term must also be quantized or perturbed, compute the combination yourself from `local` and `received`.
+`laplacian()` uses the original local state. For [weighted aggregation](network.md#weighted-aggregation), the application chooses the local term. If the local term must also be quantized or perturbed, compute the combination yourself from `local` and `received`.
 
 ## Noise and privacy experiments
 

@@ -5,8 +5,19 @@ consensus and optimization. Each node runs independently and keeps one
 bidirectional TCP connection per neighbor. The neighbor set stays fixed
 within a topology epoch.
 
-This document covers the Rust-backed `Network`. See the [README](../README.md)
-for usage examples and the separate Python/ZeroMQ implementation, `LiteNetwork`.
+This document covers `conops.Network`. The [legacy API](network.md#legacy-api)
+uses an independent Python/ZeroMQ implementation.
+
+## Public API
+
+[Graph](../python/conops/graph.py) describes an undirected topology.
+`graph[node_id]` supplies an ordered tuple of neighbor IDs. Applications can
+also provide IDs directly. The Python network retains the order for local
+operations. Rust validates membership and assigns local peer indices.
+
+The application owns aggregation weights and any per-neighbor history.
+Changing weights leaves the TCP connections and exchange counter untouched.
+Changing communication edges requires a coordinated [topology update](network.md#dynamic-topology).
 
 ## 1. Runtime
 
@@ -26,8 +37,8 @@ flowchart TB
     T <--> TCP["Persistent TCP connections"]
 ```
 
-The [Python layer](../python/conops/network.py) handles transforms and consensus
-operations. The [PyO3 frontend](../src/network.rs) validates inputs, manages
+The [Python layer](../python/conops/network.py) selects the default or per-call
+transform, prepares payloads and decodes received arrays. The [PyO3 frontend](../src/network.rs) validates inputs, manages
 buffer lifetimes, and detaches from the Python interpreter while waiting for
 worker replies. A network session spans one worker lifetime and may include
 multiple topology epochs.
@@ -88,8 +99,12 @@ and prevent new exchanges during shutdown. `ExchangeSession` tracks the next
 exchange ID and the closing flag. All exchange operations share one ID
 sequence starting at zero in each epoch.
 
-Before encoding the outgoing frames, the frontend checks for a terminal
-failure and obtains the command sender. It reuses that sender for submission.
+`exchange()` and `exchange_with_local()` encode once for all neighbors.
+The latter also decodes the outgoing payload locally. `neighborwise_exchange()`
+prepares a separate payload per neighbor. `laplacian()` calls `exchange()`
+once and combines decoded neighbor states with the original local array.
+All four operations use the same Rust exchange machinery.
+
 Neighbors must exchange compatible states in the same order. Synchronization
 is local to each edge.
 
@@ -163,8 +178,10 @@ can close gracefully. The listener, local port, and discovery mode stay unchange
 | Retained | Exchange SWITCH and reuse the connection. Static addresses must stay unchanged. |
 | Added | Connect with HELLO for the new epoch. |
 
-The worker queues FINISH or SWITCH behind earlier DATA and waits for local
-writes and matching peer messages. It then creates a new peer layout, event
+The worker queues FINISH or SWITCH behind earlier DATA.
+`DrainRequest.remaining` tracks neighbors still awaiting completion of
+the local write or the matching peer message. The worker waits for both
+conditions on every edge. It then creates a new peer layout, event
 channel, and exchange context. Events from retired tasks must never enter
 the new epoch.
 

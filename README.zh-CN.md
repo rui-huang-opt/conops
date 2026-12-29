@@ -4,11 +4,11 @@
 
 **ConOps** 让 Python 进程沿图的边与邻居同步交换 NumPy 数组。每个节点独立运行，可以在单机或多台机器上执行一致性与分布式优化算法，无需中心服务器。
 
-新实验推荐使用 **`Network`**。它的 Rust 后端通过 TCP 交换数据，支持自动发现邻居、单次指定数据变换和动态切换拓扑。**`LiteNetwork`** 保留了原有的 Python/ZeroMQ 实现，方便兼容旧代码和复现早期实验。
+新项目使用 `conops.Network`。它通过 Rust 和 TCP 交换数据，支持自动发现邻居、按次指定数据变换和动态切换拓扑。复现早期 Python/ZeroMQ 实验时，请使用 [`conops.legacy`](docs/network.md#legacy-api)。
 
 ## 安装
 
-ConOps 要求 Python 3.10 或更高版本。使用 Linux x86-64 和 Python 3.10～3.12 时，可以从 [GitHub Releases](https://github.com/rui-huang-opt/conops/releases) 下载匹配的 wheel。安装 wheel 无需 Rust 工具链。
+ConOps 要求 Python 3.10 或更高版本。从 [GitHub Releases](https://github.com/rui-huang-opt/conops/releases) 下载与平台和 Python 版本匹配的 wheel。安装 wheel 无需 Rust 工具链。
 
 ```bash
 pip install ./conops-*.whl
@@ -24,15 +24,7 @@ pip install git+https://github.com/rui-huang-opt/conops.git
 
 ## 图拓扑
 
-无向通信图表示为
-
-$$
-\mathcal{G} = (\mathcal{V}, \mathcal{E}),
-$$
-
-其中，$\mathcal{V}$ 是节点集合，$\mathcal{E}$ 是无序边的集合。
-
-在五节点环形图中，节点 1 只与节点 2 和 5 通信。`graph["1"]` 给出节点 1 的邻居 ID 和对应权重。
+`Graph` 描述无权、无向的通信拓扑。在下面的五节点环形图中，`graph["1"]` 返回邻居 ID 元组 `("2", "5")`。应用程序可以独立调整[聚合权重](docs/network.md#weighted-aggregation)，无需重建连接。
 
 ![环形拓扑](docs/images/ring_topology.png)
 
@@ -100,11 +92,10 @@ wait
 | `exchange_with_local(x)` | 本地重构状态和邻居状态字典 |
 | `neighborwise_exchange(state_map)` | 向每个邻居发送不同数组后收到的邻居状态字典 |
 | `laplacian(x)` | 图 Laplacian 作用于各节点状态后在本节点的取值 |
-| `weighted_mix(x)` | 本地状态与邻居状态的加权组合 |
 
 ## 数据变换
 
-五个方法均可通过 `transform` 单独指定本次变换。在连接建立后执行以下两次交换，第一次使用量化，第二次自动沿用网络的默认变换。
+以上方法均可通过 `transform` 单独指定本次变换。在连接建立后执行以下两次交换，第一次使用量化，第二次自动沿用网络的默认变换。
 
 ```python
 from conops.transform import UniformQuantize
@@ -123,6 +114,16 @@ if k == 10:
     chain = Graph(nodes, edges[:-1])
     network.reconfigure(chain[node_id], epoch=1)
 ```
+
+## 旧项目迁移
+
+原先使用 Python/ZeroMQ 的项目可从同一模块导入带权图和旧版网络。
+
+```python
+from conops.legacy import Graph, Network
+```
+
+继续使用 Rust 后端时，请传入邻居 ID，并在应用层处理加权聚合。详见[迁移说明](docs/network.md#migration)。
 
 ## 更多文档
 

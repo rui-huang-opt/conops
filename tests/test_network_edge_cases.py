@@ -34,7 +34,7 @@ def available_ports(count: int) -> list[int]:
 
 def test_local_validation() -> None:
     """Invalid inputs must fail locally without requiring a TCP connection."""
-    network = Network("1", neighbors={"2": 0.5, "3": 0.5})
+    network = Network("1", neighbors=("2", "3"))
     state = np.array([1.0], dtype=np.float64)
     valid = {"2": state, "3": state}
 
@@ -62,7 +62,7 @@ def test_local_validation() -> None:
     # A small frame limit must be checked before queuing DATA.
     limited = Network(
         "1",
-        neighbors={"2": 0.5},
+        neighbors=("2",),
         max_message_size=128,
     )
 
@@ -96,7 +96,7 @@ def make_state(sender: str, destination: str, case: int) -> np.ndarray:
 
 
 def worker(node_id: str, endpoints: dict[str, str]) -> str:
-    neighbors = {other: 0.25 for other in NODE_IDS if other != node_id}
+    neighbors = tuple(other for other in NODE_IDS if other != node_id)
     network = Network(node_id, neighbors, peer_endpoints=endpoints)
 
     success = False
@@ -174,8 +174,8 @@ def test_exchange_timeout() -> None:
         "2": f"tcp://127.0.0.1:{port2}",
     }
 
-    network1 = Network("1", {"2": 1.0}, peer_endpoints=endpoints)
-    network2 = Network("2", {"1": 1.0}, peer_endpoints=endpoints)
+    network1 = Network("1", ("2",), peer_endpoints=endpoints)
+    network2 = Network("2", ("1",), peer_endpoints=endpoints)
 
     try:
         network1.start()
@@ -203,7 +203,7 @@ def exchange_with_local_worker(
     node_id: str,
     endpoints: dict[str, str],
 ) -> tuple[np.ndarray, dict[str, np.ndarray]]:
-    neighbors = {other: 0.5 for other in NODE_IDS if other != node_id}
+    neighbors = tuple(other for other in NODE_IDS if other != node_id)
     transform = UniformQuantize(dtype="int8")
 
     network = Network(
