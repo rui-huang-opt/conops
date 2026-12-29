@@ -2,7 +2,24 @@
 
 [Quick start](../README.md#quick-start) · [Data transforms](transforms.md) · [Architecture](architecture.md)
 
-`Network` exchanges NumPy arrays over persistent TCP connections. Give each node a unique string ID and a mapping from neighbor IDs to weights. Both endpoints of an undirected edge must include each other.
+`Network` exchanges NumPy arrays over persistent TCP connections. Give each node a unique string ID. Both endpoints of an undirected edge must include each other. For changes from earlier releases, see [Migration](#migration).
+
+## Graph and neighbor IDs
+
+`Graph` stores undirected edges. It adds nodes mentioned only in edges, ignores repeated edges in either direction and rejects self-loops. List isolated nodes explicitly.
+
+```python
+from conops import Graph
+
+graph = Graph(["1", "2", "3", "4"], [("1", "3"), ("2", "1")])
+print(graph["1"])            # ("3", "2")
+print(graph["4"])            # ()
+print(graph.is_connected())  # False
+```
+
+Neighbors follow edge insertion order. Use `graph.nodes`, `graph.edges`, `graph.num_nodes` and the read-only `graph.adj` to inspect the graph.
+
+Pass an iterable of distinct string IDs to `Network` and `reconfigure()`. Prefer `graph[node_id]` or a tuple. If you have a weight dictionary, pass its keys explicitly with `tuple(weights)`. For a single neighbor use `("12",)`. A bare string can be interpreted as individual characters. IDs must be nonempty, contain no whitespace and differ from the local ID.
 
 ## Start a session
 
@@ -18,7 +35,7 @@ from conops import Network
 node_id = sys.argv[1]
 peer = {"1": "2", "2": "1"}[node_id]
 endpoints = {"1": "tcp://127.0.0.1:5001", "2": "tcp://127.0.0.1:5002"}
-network = Network(node_id, {peer: 0.5}, peer_endpoints=endpoints)
+network = Network(node_id, (peer,), peer_endpoints=endpoints)
 x = np.array([float(node_id)])
 
 try:
@@ -30,14 +47,14 @@ finally:
     network.close()
 ```
 
-Node 1 receives `[2.]` and node 2 receives `[1.]`. The weight affects `weighted_mix()` only. It does not scale the arrays sent by `exchange()`.
+Node 1 receives `[2.]` and node 2 receives `[1.]`.
 
 `start()` starts the local backend. `wait_connected()` waits for the configured neighbors. When hosting several nodes in one process, start all of them before waiting on any of them.
 
 | Accessor | Meaning |
 |---|---|
 | `network.node_id` | Local node ID |
-| `network.neighbors` | View of configured neighbor IDs |
+| `network.neighbors` | Tuple of configured neighbor IDs in input order |
 | `network.degree` | Number of configured neighbors |
 | `network.peers()` | Query the backend for currently connected peer IDs |
 | `network.epoch` | Current topology version |
@@ -46,10 +63,10 @@ Node 1 receives `[2.]` and node 2 receives `[1.]`. The weight affects `weighted_
 
 ### Automatic discovery
 
-Omit `peer_endpoints` to enable UDP scouting. A multicast SCOUT and a unicast HELLO advertise TCP listening ports. The configured neighbor mapping determines which peers to connect to. Discovery does not add edges to the graph.
+Omit `peer_endpoints` to enable UDP scouting. A multicast SCOUT and a unicast HELLO advertise TCP listening ports. The configured neighbor list determines which peers to connect to. Discovery does not add edges to the graph.
 
 ```python
-network = Network("1", {"2": 0.5, "5": 0.5}, group_id="ring-demo")
+network = Network("1", ("2", "5"), group_id="ring-demo")
 ```
 
 Use the same `group_id` for all participants and a different one for each independent experiment. The default group is `"default"`. A listening port of `0` lets the operating system choose an available port.
@@ -59,7 +76,7 @@ Use the same `group_id` for all participants and a different one for each indepe
 Use `peer_endpoints` to bypass UDP discovery. Supply exactly the local node and its neighbors. For a shared deployment map, select only the entries required on this node.
 
 ```python
-neighbors = {"2": 0.5, "5": 0.5}
+neighbors = ("2", "5")
 endpoints = {
     "1": "tcp://node-1:5001",
     "2": "tcp://node-2:5002",
@@ -95,7 +112,6 @@ Every operation accepts the keyword arguments `transform=None`, `timeout=None` a
 | `network.exchange_with_local(x)` | Return `(local, received)` using the same outgoing encoding for [local reconstruction](transforms.md#local-reconstruction). |
 | `network.neighborwise_exchange(state_map)` | Encode and send a separate array to each neighbor. The keys must match `network.neighbors` exactly. |
 | `network.laplacian(x)` | Compute the unweighted Laplacian at this node. |
-| `network.weighted_mix(x)` | Mix the original local state with decoded neighbor states using the configured weights. |
 
 For example, send a different residual to each neighbor by keeping one estimate per neighbor in `estimates`.
 
@@ -106,24 +122,33 @@ received = network.neighborwise_exchange(state_map, timeout=30)
 
 ### Exchange ordering
 
-Each epoch starts at exchange ID zero. All five operations share one counter. Each completed exchange advances it once. There is no user-supplied `key`.
+Each epoch starts at exchange ID zero. All four operations share one counter. Each completed exchange advances it once. There is no user-supplied `key`.
 
 Neighbors must agree on the epoch, the logical order of variables, and compatible transforms. If one node sends a model followed by a tracker while another sends them in reverse order, matching exchange IDs alone cannot detect the mistake.
 
-### Mixing and the Laplacian
+### Laplacian
 
-Let $x_i$ be the original local array and $z_j$ the decoded array from neighbor $j$. The two operations compute
+`network.laplacian(x)` performs one exchange. It uses the original local array $x_i$ and each decoded neighbor array $z_j$.
 
 $$
-\begin{aligned}
-\mathrm{laplacian}_i &= |\mathcal N_i| x_i - \sum_{j\in\mathcal N_i} z_j, \\
-\mathrm{weighted\_mix}_i &=
-\left(1-\sum_{j\in\mathcal N_i} w_{ij}\right)x_i
-+ \sum_{j\in\mathcal N_i} w_{ij}z_j.
-\end{aligned}
+L_i = |\mathcal N_i| x_i - \sum_{j\in\mathcal N_i} z_j.
 $$
 
-Use compatible shapes and dtypes for arithmetic. If the algorithm also needs the reconstructed local value, call `exchange_with_local()` and compute the update from its two results. Calling another communication method would advance the exchange counter again.
+Use compatible shapes and dtypes. If the local term must also be reconstructed, call `exchange_with_local()` and compute the result from its two outputs. Calling `laplacian()` afterward would start another exchange.
+
+### Weighted aggregation
+
+Keep weights in the application. For node 1 in the ring, this example gives each neighbor weight 0.45 and the original local state the remaining 0.10. Use a floating-point array and have all nodes participate in the exchange.
+
+```python
+weights = {"2": 0.45, "5": 0.45}
+received = network.exchange(x, timeout=30)
+mixed = (1.0 - sum(weights.values())) * x
+for nbr, weight in weights.items():
+    mixed += weight * received[nbr]
+```
+
+Changing weights alone requires no topology update. A neighbor with zero weight still participates in every exchange. To stop communicating over an edge, coordinate a topology change.
 
 ## Dynamic topology
 
@@ -138,7 +163,7 @@ network.reconfigure(chain[node_id], epoch=1, timeout=30)
 
 The initial `epoch` defaults to `0`. Each new epoch must be explicitly specified and greater than the current one. A departing node can close gracefully. A joining node can start with the target epoch.
 
-ConOps reuses TCP connections to retained neighbors, gracefully closes removed connections and connects new neighbors. It updates weights and resets exchange IDs to zero. An isolated node can use an empty neighbor mapping.
+ConOps reuses TCP connections to retained neighbors, gracefully closes removed connections and connects new neighbors. Exchange IDs restart at zero. Pass `neighbors=()` for an isolated node. After a switch, update any application-managed weights or per-neighbor history by node ID.
 
 The local listening port and discovery mode stay fixed. In automatic mode omit `peer_endpoints`. In static mode pass the updated endpoint mapping, preserving the local port and the addresses of retained neighbors.
 
@@ -174,19 +199,51 @@ An in-place update such as `x -= alpha * grad` can corrupt a pending send. Custo
 
 Inactive, already closed, failed or incompletely initialized sessions skip the handshake. Even if the handshake fails or times out, the backend releases its resources and reports the error. Use `network.close(timeout=0)` to abort immediately.
 
-## LiteNetwork
+## Migration
 
-`LiteNetwork` retains the Python/ZeroMQ implementation for existing experiments. It initializes during construction, discovers neighbors with Pyre unless given static endpoints, and communicates through ROUTER/DEALER sockets.
+| Earlier usage | Current usage |
+|---|---|
+| Rust `Network` with a neighbor weight dictionary | Pass `tuple(weights)` to the constructor and to `reconfigure()`. Keep the weights for aggregation. |
+| `graph[node_id].keys()` | Use `graph[node_id]` directly. |
+| `Graph.from_mixing_matrix(W)` | For a symmetric matrix, construct the graph from its off-diagonal edges. Keep the matrix for the update. |
+| Rust `network.weighted_mix(x)` | Use one `exchange(x)` and [apply the weights locally](#weighted-aggregation). |
+| Python/ZeroMQ `LiteNetwork` | Import `Network` from `conops.legacy` together with the legacy graph. |
+
+For example, if the rows of a symmetric matrix `W` correspond to the ordered list `nodes`, build one edge per nonzero off-diagonal pair.
 
 ```python
-from conops import LiteNetwork
+from conops import Graph
 
-network = LiteNetwork(node_id=node_id, neighbors=neighbors)
+edges = [
+    (u, nodes[j])
+    for i, u in enumerate(nodes)
+    for j in range(i + 1, len(nodes))
+    if W[i, j] != 0
+]
+graph = Graph(nodes, edges)
+```
+
+The application is responsible for checking any stochasticity or symmetry conditions required by the algorithm.
+
+## Legacy API
+
+`conops.legacy.Graph` retains weighted neighbor dictionaries and `from_mixing_matrix()`. Its companion `conops.legacy.Network` initializes during construction and uses Pyre discovery or static endpoints with ZeroMQ ROUTER/DEALER sockets.
+
+For a two-node experiment, run this snippet with a distinct `node_id` on each process (`"1"` and `"2"`) and a local NumPy array `x`.
+
+```python
+from conops.legacy import Graph as LegacyGraph
+from conops.legacy import Network as LegacyNetwork
+
+graph = LegacyGraph(["1", "2"], [("1", "2")])
+network = LegacyNetwork(node_id=node_id, neighbors=graph[node_id])
 try:
     for _ in range(50):
-        x = x - alpha * network.laplacian(x)
+        x = x - 0.45 * network.laplacian(x)
 finally:
     network.close()
 ```
 
-LiteNetwork has no dynamic topology reconfiguration, automatic exchange ID tracking, application-level acknowledgments, replay or FINISH handshake. Its sends use `copy=False`, so keep outgoing buffers unchanged while ZeroMQ may still reference them.
+Use one backend throughout a communication group. The protocols are incompatible. The legacy implementation has no topology reconfiguration, automatic exchange IDs or FINISH handshake. Its sends use `copy=False`, so keep outgoing buffers unchanged while ZeroMQ may still reference them.
+
+For wall-clock comparisons, record the ConOps revision, dependency versions, hardware and network setup. Pin the original environment when reproducing historical runs.

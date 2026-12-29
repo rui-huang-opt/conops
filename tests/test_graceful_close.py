@@ -20,7 +20,8 @@ from multiprocessing import get_context
 import numpy as np
 import pytest
 
-from conops import LiteNetwork, Network
+from conops import Network
+from conops.legacy import Network as LegacyNetwork
 
 NODES = ["1", "2", "3"]
 NEIGHBORS = {"1": {"2": 0.5}, "2": {"1": 0.5, "3": 0.5}, "3": {"2": 0.5}}
@@ -47,7 +48,7 @@ def run_node(backend: str, node_id: str, endpoints: dict[str, str]) -> bool:
     if backend == "Rust":
         network = Network(
             node_id=node_id,
-            neighbors=neighbors,
+            neighbors=tuple(neighbors),
             peer_endpoints=local_endpoints,
         )
 
@@ -75,8 +76,8 @@ def run_node(backend: str, node_id: str, endpoints: dict[str, str]) -> bool:
 
         return True
 
-    if backend == "Lite":
-        network = LiteNetwork(
+    if backend == "Legacy":
+        network = LegacyNetwork(
             node_id=node_id,
             neighbors=neighbors,
             peer_endpoints=local_endpoints,
@@ -97,7 +98,7 @@ def run_node(backend: str, node_id: str, endpoints: dict[str, str]) -> bool:
             return True
 
         finally:
-            # LiteNetwork does not use a FINISH handshake.
+            # LegacyNetwork does not use a FINISH handshake.
             network.close()
 
     raise ValueError(f"Unknown backend: {backend}")
@@ -121,8 +122,8 @@ def test_rust_close_after_exchange() -> None:
     run_processes("Rust")
 
 
-def test_lite_close_after_exchange() -> None:
-    run_processes("Lite")
+def test_legacy_close_after_exchange() -> None:
+    run_processes("Legacy")
 
 
 def recv_exact(sock: socket.socket, n: int) -> bytes:
@@ -214,7 +215,7 @@ def test_rust_close_waits_for_finish() -> None:
 
     network = Network(
         node_id="1",
-        neighbors={"2": 1.0},
+        neighbors=("2",),
         peer_endpoints=endpoints,
     )
 
@@ -255,7 +256,7 @@ def test_rust_close_waits_for_finish() -> None:
 
 def test_close_without_start() -> None:
     """Closing an inactive network must be safe and idempotent."""
-    network = Network(node_id="1", neighbors={})
+    network = Network(node_id="1", neighbors=())
 
     network.close()
     network.close()
@@ -271,7 +272,7 @@ def test_close_before_connected() -> None:
 
     network = Network(
         node_id="2",
-        neighbors={"1": 1.0},
+        neighbors=("1",),
         peer_endpoints=endpoints,
     )
 

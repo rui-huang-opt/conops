@@ -19,13 +19,13 @@ from conops import Network
 TIMEOUT = 10.0
 
 GRAPHS = (
-    {"1": {"2": 0.25}, "2": {"1": 0.25, "3": 0.25}, "3": {"2": 0.25}},
-    {"1": {"2": 0.5, "3": 0.25}, "2": {"1": 0.5}, "3": {"1": 0.25}},
-    {"1": {"2": 0.125}, "2": {"1": 0.125}, "3": {}},
-    {"1": {}, "2": {}, "3": {}},
+    {"1": ("2",), "2": ("1", "3"), "3": ("2",)},
+    {"1": ("2", "3"), "2": ("1",), "3": ("1",)},
+    {"1": ("2",), "2": ("1",), "3": ()},
+    {"1": (), "2": (), "3": ()},
 )
 
-PAIR = {"1": {"2": 1.0}, "2": {"1": 1.0}}
+PAIR = {"1": ("2",), "2": ("1",)}
 
 
 def available_endpoints(node_ids: tuple[str, ...]) -> dict[str, str]:
@@ -45,13 +45,13 @@ def available_endpoints(node_ids: tuple[str, ...]) -> dict[str, str]:
 def local_endpoints(
     endpoints: dict[str, str],
     node_id: str,
-    neighbors: dict[str, float],
+    neighbors: tuple[str, ...],
 ) -> dict[str, str]:
     return {node: endpoints[node] for node in (node_id, *neighbors)}
 
 
 @contextmanager
-def running_networks(graph: dict[str, dict[str, float]]):
+def running_networks(graph: dict[str, tuple[str, ...]]):
     endpoints = available_endpoints(tuple(graph))
     networks = {
         node: Network(
@@ -79,7 +79,7 @@ def reconfigure_all(
     networks: dict[str, Network],
     endpoints: dict[str, str],
     pool: ThreadPoolExecutor,
-    graph: dict[str, dict[str, float]],
+    graph: dict[str, tuple[str, ...]],
     epoch: int,
 ) -> None:
     futures = [
@@ -97,7 +97,7 @@ def reconfigure_all(
         future.result(timeout=2 * TIMEOUT)
 
 
-def test_reconfigure_changes_edges_weights_and_isolation() -> None:
+def test_reconfigure_changes_edges_and_isolation() -> None:
     """Exercise retained, removed, added, and temporarily isolated nodes."""
     with running_networks(GRAPHS[0]) as (networks, endpoints, pool):
         # Reintroduce the initial topology after a completely disconnected epoch.
@@ -107,7 +107,7 @@ def test_reconfigure_changes_edges_weights_and_isolation() -> None:
 
             for node, network in networks.items():
                 assert network.epoch == epoch
-                assert set(network.neighbors) == set(graph[node])
+                assert network.neighbors == graph[node]
                 assert set(network.peers()) == set(graph[node])
 
             futures = {
@@ -128,25 +128,6 @@ def test_reconfigure_changes_edges_weights_and_isolation() -> None:
                 assert set(received) == set(graph[node])
                 for peer, state in received.items():
                     np.testing.assert_array_equal(state, [epoch, int(peer), int(node)])
-
-            # Verify that Python-side weights are also updated.
-            futures = {
-                node: pool.submit(
-                    network.weighted_mix,
-                    np.array([float(node)]),
-                    timeout=TIMEOUT,
-                )
-                for node, network in networks.items()
-            }
-
-            for node, future in futures.items():
-                expected = float(node) + sum(
-                    weight * (int(peer) - int(node))
-                    for peer, weight in graph[node].items()
-                )
-                np.testing.assert_allclose(
-                    future.result(timeout=2 * TIMEOUT), [expected]
-                )
 
         # Graceful shutdown must still work after multiple epochs.
         futures = [
@@ -186,7 +167,7 @@ def test_reconfigure_reuses_connection_and_resets_exchange_ids() -> None:
         endpoints = available_endpoints(("1",))
         endpoints["2"] = f"tcp://127.0.0.1:{listener.getsockname()[1]}"
 
-        network = Network("1", {"2": 1.0}, peer_endpoints=endpoints)
+        network = Network("1", ("2",), peer_endpoints=endpoints)
 
         try:
             network.start()
@@ -216,7 +197,7 @@ def test_reconfigure_reuses_connection_and_resets_exchange_ids() -> None:
 
                 future = pool.submit(
                     network.reconfigure,
-                    {"2": 0.5},
+                    ("2",),
                     epoch=1,
                     peer_endpoints=endpoints,
                     timeout=TIMEOUT,
@@ -264,7 +245,7 @@ def test_invalid_epoch_preserves_session() -> None:
         for epoch in (0, 1, 2):
             with pytest.raises(ValueError):
                 a.reconfigure(
-                    {"2": 0.5},
+                    ("2",),
                     epoch=epoch,
                     peer_endpoints=endpoints,
                     timeout=TIMEOUT,
@@ -273,7 +254,7 @@ def test_invalid_epoch_preserves_session() -> None:
         # A retained connection cannot silently change its endpoint.
         with pytest.raises(ValueError):
             a.reconfigure(
-                {"2": 0.5},
+                ("2",),
                 epoch=3,
                 peer_endpoints={**endpoints, "2": endpoints["1"]},
                 timeout=TIMEOUT,
@@ -333,14 +314,14 @@ def test_reconfigure_timeout_waiting_for_new_peer() -> None:
     endpoints = available_endpoints(("1", "2"))
 
     # Node 1 is absent. Node 2 starts isolated and later waits for node 1.
-    network = Network("2", {}, peer_endpoints={"2": endpoints["2"]})
+    network = Network("2", (), peer_endpoints={"2": endpoints["2"]})
     try:
         network.start()
         network.wait_connected(timeout=TIMEOUT)
 
         with pytest.raises(TimeoutError):
             network.reconfigure(
-                {"1": 1.0},
+                ("1",),
                 epoch=1,
                 peer_endpoints=endpoints,
                 timeout=0.2,

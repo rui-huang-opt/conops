@@ -1,10 +1,10 @@
 """
-Compare startup and exchange timing in ConOps Network and LiteNetwork.
+Compare startup and exchange timing in ConOps Network and LegacyNetwork.
 
 Examples:
-    python benchmarks/benchmark_peer_discovery.py --case ring
-    python benchmarks/benchmark_peer_discovery.py --case delayed
-    python benchmarks/benchmark_peer_discovery.py --case delayed --backend network
+    python benchmark/benchmark_peer_discovery.py --case ring
+    python benchmark/benchmark_peer_discovery.py --case delayed
+    python benchmark/benchmark_peer_discovery.py --case delayed --backend network
 """
 
 from __future__ import annotations
@@ -26,14 +26,14 @@ os.environ["OMP_NUM_THREADS"] = "1"
 os.environ["MKL_NUM_THREADS"] = "1"
 
 
-Backend = Literal["network", "lite"]
+Backend = Literal["network", "legacy"]
 Case = Literal["ring", "delayed"]
-Neighbors = dict[str, float]
-Topology = dict[str, Neighbors]
+LegacyNeighbors = dict[str, float]
+Topology = dict[str, LegacyNeighbors]
 
 
 class Args(argparse.Namespace):
-    backend: Literal["both", "network", "lite"]
+    backend: Literal["both", "network", "legacy"]
     case: Case
     n_iter: int
     delay: float
@@ -80,7 +80,7 @@ def make_topology(case: Case) -> Topology:
 
 def worker(
     node_id: str,
-    neighbors: Neighbors,
+    legacy_neighbors: LegacyNeighbors,
     backend: Backend,
     group_id: str,
     n_iter: int,
@@ -89,14 +89,16 @@ def worker(
     timeout: float,
     results: Queue[WorkerResult],
 ) -> None:
-    network: Network | LiteNetwork | None = None
+    network: Network | LegacyNetwork | None = None
     result: WorkerResult = {"node_id": node_id}
 
     try:
         import numpy as np
         from numpy.typing import NDArray
-        from conops import LiteNetwork, Network
+        from conops import Network
+        from conops.legacy import Network as LegacyNetwork
 
+        neighbors = tuple(legacy_neighbors)
         x: NDArray[np.float64] = np.full(20, float(node_id), dtype=np.float64)
 
         # Only the controlled case synchronizes process launch, BEFORE networking.
@@ -113,10 +115,10 @@ def worker(
             network.start()
             network.wait_connected(timeout=timeout)
         else:
-            # LiteNetwork performs discovery and its initial handshake in __init__.
-            network = LiteNetwork(
+            # LegacyNetwork performs discovery and its initial handshake in __init__.
+            network = LegacyNetwork(
                 node_id=node_id,
-                neighbors=neighbors,
+                neighbors=legacy_neighbors,
                 group_id=group_id,
             )
 
@@ -264,7 +266,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--backend",
-        choices=("both", "network", "lite"),
+        type=lambda value: "legacy" if value == "lite" else value,
+        choices=("both", "network", "legacy"),
         default="both",
     )
     parser.add_argument("--case", choices=("ring", "delayed"), default="ring")
@@ -288,7 +291,7 @@ def main() -> None:
         parser.error("timeout must be positive")
 
     if args.backend == "both":
-        backends = ("lite", "network")
+        backends = ("legacy", "network")
     else:
         backends = (args.backend,)
 

@@ -5,7 +5,7 @@ Run: python -m pytest -v tests/test_copy_modes.py
 
 Requires the ConOps extension built with maturin develop --release.
 
-Covers broadcast, neighborwise, laplacian, and weighted_mix. Sent buffers are
+Covers broadcast, neighborwise, and laplacian. Sent buffers are
 never modified in place; copy=False requires that the actual payload storage
 (including any aliases or transform buffers) stays unchanged while in use.
 """
@@ -21,7 +21,7 @@ from conops import Network
 
 NODES = ["1", "2", "3"]
 NEIGHBORS = {
-    node_id: {peer_id: 0.25 for peer_id in NODES if peer_id != node_id}
+    node_id: tuple(peer for peer in NODES if peer != node_id)
     for node_id in NODES
 }
 TIMEOUT = 15.0
@@ -91,20 +91,13 @@ def run_node(node_id: str, endpoints: dict[str, str]) -> bool:
                     )
                     np.testing.assert_array_equal(value, expected)
 
-                # Exercise the convenience methods in both copy modes.
+                # Exercise laplacian() in both copy modes.
                 x = np.full(32, float(node_id), dtype=np.float64)
                 laplacian = network.laplacian(x, timeout=TIMEOUT, copy=copy)
                 expected_laplacian = len(neighbors) * int(node_id) - sum(
                     int(peer_id) for peer_id in neighbors
                 )
                 np.testing.assert_array_equal(laplacian, expected_laplacian)
-
-                mixed = network.weighted_mix(x, timeout=TIMEOUT, copy=copy)
-                expected_mix = (1.0 - sum(neighbors.values())) * int(node_id)
-                expected_mix += sum(
-                    weight * int(peer_id) for peer_id, weight in neighbors.items()
-                )
-                np.testing.assert_array_equal(mixed, expected_mix)
 
                 del state_map, state
                 gc.collect()

@@ -182,7 +182,7 @@ def broadcast_worker(node_id: str, endpoints: dict[str, str]) -> str:
     peer_id = "2" if node_id == "1" else "1"
     network = Network(
         node_id=node_id,
-        neighbors={peer_id: 1.0},
+        neighbors=(peer_id,),
         group_id="disconnect-smoke-test",
         peer_endpoints=endpoints,
     )
@@ -256,7 +256,7 @@ def neighborwise_worker(
     node_id: str,
     endpoints: dict[str, str],
 ) -> tuple[str, int]:
-    neighbors = {peer: 0.5 for peer in NEIGHBORS[node_id]}
+    neighbors = NEIGHBORS[node_id]
 
     # Static endpoints must cover only self + actual neighbors.
     local_endpoints = {peer: endpoints[peer] for peer in (node_id, *neighbors)}

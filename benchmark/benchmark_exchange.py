@@ -1,8 +1,8 @@
 """Benchmark ConOps exchange() on a persistent five-node localhost ring.
 
-Each subprocess starts Rust and Lite once, reuses both connections for every
+Each subprocess starts Rust and Legacy once, reuses both connections for every
 repeat, and excludes setup and same-size warmup from the measurements.
-The --copy / --no-copy option applies only to Rust. Lite is unchanged.
+The --copy / --no-copy option applies only to Rust. Legacy is unchanged.
 No process barrier is used.
 
 Examples
@@ -21,11 +21,14 @@ from statistics import median
 
 import numpy.random as npr
 
-from conops import Graph, LiteNetwork, Network
+from conops import Graph, Network
+from conops.legacy import Graph as LegacyGraph
+from conops.legacy import Network as LegacyNetwork
 
 NODES = ["1", "2", "3", "4", "5"]
 EDGES = [("1", "2"), ("2", "3"), ("3", "4"), ("4", "5"), ("5", "1")]
 GRAPH = Graph(NODES, EDGES)
+LEGACY_GRAPH = LegacyGraph(NODES, EDGES)
 
 
 def measure_rust(
@@ -51,8 +54,8 @@ def measure_rust(
     return time.perf_counter() - before
 
 
-def measure_lite(
-    network: LiteNetwork,
+def measure_legacy(
+    network: LegacyNetwork,
     node_id: str,
     n_state: int,
     n_iter: int,
@@ -74,7 +77,6 @@ def measure_lite(
 
 def benchmark_node(
     node_id: str,
-    neighbors: dict[str, float],
     group_id: str,
     n_iter: int,
     n_state: int,
@@ -83,27 +85,27 @@ def benchmark_node(
     copy: bool,
 ) -> dict[str, list[float]]:
     """One subprocess per node; both connections persist across repeats."""
-    results: dict[str, list[float]] = {"Rust": [], "Lite": []}
+    results: dict[str, list[float]] = {"Rust": [], "Legacy": []}
     rust: Network | None = None
-    lite: LiteNetwork | None = None
+    legacy: LegacyNetwork | None = None
     rust_started = False
 
     try:
         rust = Network(
             node_id=node_id,
-            neighbors=neighbors,
+            neighbors=GRAPH[node_id],
             group_id=f"{group_id}-rust",
         )
         rust.start()
         rust_started = True
         rust.wait_connected(timeout=30)
 
-        lite = LiteNetwork(
+        legacy = LegacyNetwork(
             node_id=node_id,
-            neighbors=neighbors,
-            group_id=f"{group_id}-lite",
+            neighbors=LEGACY_GRAPH[node_id],
+            group_id=f"{group_id}-legacy",
         )
-        print(f"Node {node_id} | Rust and Lite connected", flush=True)
+        print(f"Node {node_id} | Rust and Legacy connected", flush=True)
 
         for repeat in range(repeats):
             if repeat % 2 == 0:
@@ -117,23 +119,23 @@ def benchmark_node(
                 )
                 results["Rust"].append(rust_elapsed)
 
-                lite_elapsed = measure_lite(
-                    network=lite,
+                legacy_elapsed = measure_legacy(
+                    network=legacy,
                     node_id=node_id,
                     n_state=n_state,
                     n_iter=n_iter,
                     n_warmup=n_warmup,
                 )
-                results["Lite"].append(lite_elapsed)
+                results["Legacy"].append(legacy_elapsed)
             else:
-                lite_elapsed = measure_lite(
-                    network=lite,
+                legacy_elapsed = measure_legacy(
+                    network=legacy,
                     node_id=node_id,
                     n_state=n_state,
                     n_iter=n_iter,
                     n_warmup=n_warmup,
                 )
-                results["Lite"].append(lite_elapsed)
+                results["Legacy"].append(legacy_elapsed)
 
                 rust_elapsed = measure_rust(
                     network=rust,
@@ -150,8 +152,8 @@ def benchmark_node(
     finally:
         # Drain/close are outside every timed interval; no barrier is added.
         try:
-            if lite is not None:
-                lite.close(timeout=10.0)
+            if legacy is not None:
+                legacy.close(timeout=10.0)
         finally:
             if rust is not None:
                 rust.close(timeout=10.0 if rust_started else 0.0)
@@ -173,7 +175,6 @@ def run_benchmark(
             executor.submit(
                 benchmark_node,
                 node_id,
-                GRAPH[node_id],
                 group_id,
                 n_iter,
                 n_state,
@@ -194,13 +195,13 @@ def main() -> None:
     parser.add_argument("--n-state", type=int, default=5)
     parser.add_argument("--n-warmup", type=int, default=5)
     parser.add_argument("--repeats", type=int, default=5)
-    parser.add_argument("--group_id", default=None)
+    parser.add_argument("--group-id", "--group_id", default=None)
     parser.add_argument(
         "--copy",
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Rust only: copy payload into a send snapshot (default: true). "
-        "Use --no-copy to borrow the NumPy payload; Lite is unchanged.",
+        "Use --no-copy to borrow the NumPy payload; Legacy is unchanged.",
     )
 
     args = parser.parse_args()
@@ -223,16 +224,16 @@ def main() -> None:
         copy=args.copy,
     )
 
-    results: dict[str, list[float]] = {"Rust": [], "Lite": []}
+    results: dict[str, list[float]] = {"Rust": [], "Legacy": []}
     print("\nPer-repeat maximum node times")
     for repeat in range(args.repeats):
-        order = ("Rust", "Lite") if repeat % 2 == 0 else ("Lite", "Rust")
+        order = ("Rust", "Legacy") if repeat % 2 == 0 else ("Legacy", "Rust")
         for kind in order:
             times = [node[kind][repeat] for node in node_results]
             elapsed = max(times)
             results[kind].append(elapsed)
             print(
-                f"Run {repeat + 1:02d} | {kind:4s} | "
+                f"Run {repeat + 1:02d} | {kind:6s} | "
                 f"max={elapsed:.3f}s | "
                 f"nodes={[round(t, 3) for t in times]}",
                 flush=True,
@@ -241,7 +242,7 @@ def main() -> None:
     print(f"\nSummary (median of maximum node times; Rust copy={args.copy})")
     for kind, times in results.items():
         print(
-            f"{kind:4s}: {median(times):.3f}s "
+            f"{kind:6s}: {median(times):.3f}s "
             f"(min={min(times):.3f}s, max={max(times):.3f}s)",
             flush=True,
         )

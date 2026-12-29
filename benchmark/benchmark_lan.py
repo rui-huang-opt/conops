@@ -1,7 +1,7 @@
 """
 Benchmark ConOps communication performance across two LAN machines.
 
-This benchmark compares Network (Rust) and LiteNetwork (ZeroMQ).
+This benchmark compares Network (Rust) and LegacyNetwork (ZeroMQ).
 
 Ray is required for distributed process management. To run the benchmark,
 install Ray on both machines and configure a Ray cluster before execution.
@@ -27,7 +27,9 @@ import ray
 from ray.actor import ActorProxy
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
-from conops import Graph, LiteNetwork, Network
+from conops import Graph, Network
+from conops.legacy import Graph as LegacyGraph
+from conops.legacy import Network as LegacyNetwork
 
 NODES = ["1", "2", "3", "4", "5", "6"]
 EDGES = [
@@ -53,14 +55,15 @@ NODE_PORTS = {node: 48000 + int(node) for node in NODES}
 
 
 class BenchmarkNode:
-    """One persistent process with one Rust and one Lite connection."""
+    """One persistent process with one Rust and one Legacy connection."""
 
     def __init__(self, node_id: str, config: dict):
         self.node_id = node_id
         self.args = SimpleNamespace(**config)
         self.neighbors = Graph(NODES, EDGES)[node_id]
+        self.legacy_neighbors = LegacyGraph(NODES, EDGES)[node_id]
         self.rust: Network | None = None
-        self.lite: LiteNetwork | None = None
+        self.legacy: LegacyNetwork | None = None
         self.rust_started = False
         self.prepared_kind: str | None = None
 
@@ -93,10 +96,10 @@ class BenchmarkNode:
         self.rust_started = True
         self.rust.wait_connected(timeout=120)
 
-        self.lite = LiteNetwork(
+        self.legacy = LegacyNetwork(
             node_id=self.node_id,
-            neighbors=self.neighbors,
-            group_id=f"{args.group_id}-lite",
+            neighbors=self.legacy_neighbors,
+            group_id=f"{args.group_id}-legacy",
         )
         print(f"Node {self.node_id} | both backends connected", flush=True)
 
@@ -110,10 +113,10 @@ class BenchmarkNode:
             assert self.rust is not None
             for _ in range(self.args.n_warmup):
                 self.rust.exchange(x, copy=self.args.copy)
-        elif kind == "Lite":
-            assert self.lite is not None
+        elif kind == "Legacy":
+            assert self.legacy is not None
             for _ in range(self.args.n_warmup):
-                self.lite.exchange(x)
+                self.legacy.exchange(x)
         else:
             raise ValueError(f"Unknown backend: {kind}")
 
@@ -135,10 +138,10 @@ class BenchmarkNode:
                 x = x - 0.25 * self.rust.laplacian(x, copy=self.args.copy)
                 y = y - 0.20 * self.rust.laplacian(y, copy=self.args.copy)
         else:
-            assert self.lite is not None
+            assert self.legacy is not None
             for _ in range(self.args.n_iter - 1):
-                x = x - 0.25 * self.lite.laplacian(x)
-                y = y - 0.20 * self.lite.laplacian(y)
+                x = x - 0.25 * self.legacy.laplacian(x)
+                y = y - 0.20 * self.legacy.laplacian(y)
         elapsed = time.perf_counter() - start
 
         self.prepared_kind = None
@@ -148,9 +151,9 @@ class BenchmarkNode:
     @ray.method
     def close(self) -> None:
         try:
-            if self.lite is not None:
-                self.lite.close(timeout=10.0)
-                self.lite = None
+            if self.legacy is not None:
+                self.legacy.close(timeout=10.0)
+                self.legacy = None
         finally:
             if self.rust is not None:
                 self.rust.close(timeout=10.0 if self.rust_started else 0.0)
@@ -236,10 +239,10 @@ def main() -> None:
         # Establish all connections concurrently.
         call_all(actors, "connect", timeout=args.timeout)
 
-        results = {node_id: {"Rust": [], "Lite": []} for node_id in NODES}
+        results = {node_id: {"Rust": [], "Legacy": []} for node_id in NODES}
 
         for repeat in range(args.repeats):
-            order = ("Rust", "Lite") if repeat % 2 == 0 else ("Lite", "Rust")
+            order = ("Rust", "Legacy") if repeat % 2 == 0 else ("Legacy", "Rust")
 
             for kind in order:
                 call_all(actors, "warmup", kind, timeout=args.timeout)
@@ -250,7 +253,7 @@ def main() -> None:
                     results[node_id][kind].append(elapsed[node_id])
 
                 print(
-                    f"Run {repeat + 1:02d} | {kind:4s} | "
+                    f"Run {repeat + 1:02d} | {kind:6s} | "
                     f"slowest={max(elapsed.values()):.3f}s | "
                     + ", ".join(f"node {n}={elapsed[n]:.3f}s" for n in NODES),
                     flush=True,
@@ -262,20 +265,20 @@ def main() -> None:
                 f"Node {node_id}: "
                 + " | ".join(
                     f"{kind}={median(results[node_id][kind]):.3f}s"
-                    for kind in ("Rust", "Lite")
+                    for kind in ("Rust", "Legacy")
                 ),
                 flush=True,
             )
 
         print("\n=== Six-node benchmark (slowest local time per round) ===")
-        for kind in ("Rust", "Lite"):
+        for kind in ("Rust", "Legacy"):
             slowest_each_repeat = [
                 max(results[n][kind][repeat] for n in NODES)
                 for repeat in range(args.repeats)
             ]
 
             print(
-                f"{kind:4s}: median={median(slowest_each_repeat):.3f}s "
+                f"{kind:6s}: median={median(slowest_each_repeat):.3f}s "
                 f"(min={min(slowest_each_repeat):.3f}s, "
                 f"max={max(slowest_each_repeat):.3f}s)",
                 flush=True,
