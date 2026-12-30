@@ -2,7 +2,7 @@
 
 [Quick start](../README.md#quick-start) · [Network guide](network.md) · [Buffer ownership](network.md#buffer-ownership)
 
-A transform controls what a node sends and how the receiver reconstructs an array. Use it to change precision, add noise, or define a custom representation. Import the built-in transforms from `conops.transform`.
+A transform controls what a node sends and how the receiver reconstructs an array. Use it to change precision, sparsify updates, add noise, or define a custom representation. Import the built-in transforms from `conops.transform`.
 
 ## Default and per-call transforms
 
@@ -35,6 +35,8 @@ finally:
 
 The second call uses `q16`. The override leaves the network default unchanged. ConOps uses the selected instance to encode outgoing data and decode incoming data. Choose compatible transforms on both ends of each edge. The protocol does not negotiate this choice.
 
+See [multi_vars.py](../examples/multi_vars.py) for a complete two-variable example.
+
 ## Built-in transforms
 
 The examples below use floating-point input arrays. The `dtype` of a quantizer selects its transmitted integer representation. Decoding reconstructs values in the source dtype, so casting back to that dtype does not recover lost precision.
@@ -48,8 +50,11 @@ The examples below use floating-point input arrays. The `dtype` of a quantizer s
 | `StochasticQuantize(dtype="int8")` | Use a dynamic scale and randomly round each value to one of the two neighboring levels. |
 | `DitheredQuantize(step, dtype="int16")` | Add uniform dither before rounding and transmit its seed so the decoder can subtract the same dither. Out-of-range values raise `OverflowError`. |
 | `SignQuantize()` | Send signs and a shared mean absolute value. Zero maps to the positive sign. |
-| `GaussianNoise(loc=0.0, scale=1.0)` | Add Gaussian noise during encoding. |
-| `DPMechanism(epsilon, sensitivity)` | Add Laplace noise with scale `sensitivity / epsilon` during encoding. |
+| `TopK(k=100)` | Keep the coordinates with the largest absolute values. |
+| `RandomK(ratio=0.1)` | Sample coordinates uniformly without replacement. |
+| `LaplaceNoise(loc=0.0, scale=1.0)` | Add Laplace noise with variance `2 * scale**2`. |
+| `GaussianNoise(loc=0.0, scale=1.0)` | Add Gaussian noise with standard deviation `scale`. |
+| `TruncatedLaplaceNoise(low, high, loc=0.0, scale=1.0)` | Sample Laplace noise conditioned on the specified interval. |
 | `DPQuantize(epsilon, bound)` | Clip each element to a public bound and transmit a randomized sign. The encoder divides the per-array budget across elements. |
 
 ### Choosing a quantizer
@@ -81,6 +86,26 @@ print("Encoded bytes", len(meta) + payload.nbytes)
 
 For the current DATA format, add 13 bytes for the type, exchange ID and metadata length when checking [message limits](network.md#message-limits). The outer four-byte length prefix is separate.
 
+## Sparsification
+
+Use `TopK` to preserve large updates or `RandomK` to give each coordinate the same chance of being selected. Pass exactly one of `k` (a positive integer) or `ratio` (in `(0, 1]`). For an array of size `n`, the retained count is `min(k, n)` or `ceil(ratio * n)`.
+
+```python
+from conops.transform import RandomK, TopK
+
+largest = TopK(ratio=0.01)
+sample = RandomK(k=2_000, unbiased=True, seed=42)
+
+local, received = network.exchange_with_local(x, transform=largest)
+updates = network.exchange(delta, transform=sample)
+```
+
+Both transforms select across the entire flattened array in C order. Decoding restores a dense array with the original shape and dtype, filling omitted coordinates with zeros. Use finite real floating-point or integer inputs. `TopK` may choose any of the coordinates tied at the cutoff.
+
+By default, `RandomK` keeps selected values unchanged. With `unbiased=True`, it requires floating-point input and multiplies each selected value by `n / retained_count` so the reconstruction equals the input in expectation. Reuse the instance across iterations to advance its generator. Use different seeds on different nodes when you want independent sampling patterns.
+
+For a partial selection, each retained coordinate costs four bytes for its index plus the original value size. Keeping 1% of 200,000 float64 values takes 24,000 payload bytes, compared with 1,600,000 for the dense array. Empty and full selections omit indices. Sparse encoding can increase the payload size at high retention ratios.
+
 ## Local reconstruction
 
 `exchange_with_local()` encodes the outgoing state once and decodes that same metadata and payload locally. It returns `(local, received)`. The dictionary contains neighbor IDs only. A deterministic decoder reconstructs the same values locally and remotely, even if encoding uses random rounding.
@@ -102,19 +127,44 @@ Re-encoding `delta` could sample a different increment. Use `peer_deltas` to upd
 
 ## Noise and privacy experiments
 
-`exchange()` and `exchange_with_local()` send one encoded payload to all neighbors. With `GaussianNoise`, all neighbors receive the same realization of the sender's noise. To simulate independent draws for each outgoing edge, call `neighborwise_exchange()` with a transform that samples on each encoding.
+The three additive noise transforms require real floating-point arrays and preserve their dtype. Choose a finite `loc` and a positive finite `scale`.
 
 ```python
-from conops.transform import GaussianNoise
+from conops.transform import GaussianNoise, LaplaceNoise, TruncatedLaplaceNoise
 
-noise = GaussianNoise(scale=0.01)
-states = {nbr: x for nbr in network.neighbors}
-received = network.neighborwise_exchange(states, transform=noise, timeout=30)
+noise = TruncatedLaplaceNoise(low=-0.1, high=0.1, scale=0.02)
+local, received = network.exchange_with_local(x, transform=noise)
 ```
 
-Use floating-point arrays for additive noise. The implementation casts noise to the input dtype, so integer arrays can truncate it.
+`TruncatedLaplaceNoise` draws from the underlying Laplace distribution conditioned on `low <= noise <= high`. Use finite bounds with `low < high`. The bounds apply to the noise before casting. The transmitted state can lie outside that interval. Asymmetric truncation can shift the mean away from `loc`.
 
-Adding noise alone does not establish a privacy guarantee for a training run. For `DPMechanism`, justify the sensitivity under your adjacency definition. For `DPQuantize`, use a nonempty finite array with public shape and dtype, and choose a positive public bound independently of the private sample. Large arrays or small budgets can yield very noisy reconstructions. Account for repeated releases, including independently encoded messages to different neighbors. ConOps does not track a cumulative privacy budget.
+`exchange()`, `exchange_with_local()` and `laplacian()` encode once, so every neighbor receives the same noisy state. For a fresh draw per outgoing edge, use the following pattern.
+
+```python
+states = {nbr: x for nbr in network.neighbors}
+received = network.neighborwise_exchange(states, transform=GaussianNoise(scale=0.01))
+```
+
+For reproducible simulations, pass `seed` once and reuse the instance. With `seed=None`, the noise transforms use NumPy's global random state. `RandomK` always uses its own generator.
+
+### Calibrating noise for one release
+
+Replace `DPMechanism(epsilon, sensitivity)` with `LaplaceNoise.from_privacy_budget(epsilon=epsilon, sensitivity=sensitivity)`. Both calibration helpers require positive finite `epsilon` and `sensitivity`. Supply the global sensitivity of the entire released array under your chosen adjacency definition.
+
+```python
+laplace = LaplaceNoise.from_privacy_budget(epsilon=1.0, sensitivity=0.1)
+gaussian = GaussianNoise.from_privacy_budget(
+    epsilon=1.0, delta=1e-5, sensitivity=0.1
+)
+```
+
+- Laplace calibration uses L1 sensitivity and sets `scale = sensitivity / epsilon`.
+- Gaussian calibration uses L2 sensitivity and requires `0 < delta < 1`. It computes the scale numerically at construction using the [analytic Gaussian mechanism](https://proceedings.mlr.press/v80/balle18a.html).
+- Truncation changes the distribution. The ordinary Laplace calibration does not carry over to `TruncatedLaplaceNoise`.
+
+These helpers support experiments. They do not estimate sensitivity, clip inputs, provide secure randomness or account for repeated releases. A privacy analysis must cover all iterations and independently sampled messages to different neighbors. Keep reproducible seeds for simulations.
+
+`DPQuantize` separately clips values to a public bound and randomizes signs. Use a nonempty finite array with public shape and dtype. Choose a positive public bound independently of the private sample.
 
 ## Stateful transforms
 
