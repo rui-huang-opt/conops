@@ -118,10 +118,12 @@ All four methods accept a per-call `transform`. For example, use the following c
 ```python
 from conops.transform import UniformQuantize
 
-q8 = UniformQuantize(dtype="int8")
+q8 = UniformQuantize(bits=8)
 local, received = network.exchange_with_local(x, transform=q8)
 received = network.exchange(x)
 ```
+
+Use `UniformQuantize(bits=4)` to pack two values per byte or `SignQuantize()` to send one bit per sign. See [Choosing a quantizer](docs/transforms.md#choosing-a-quantizer) for payload sizes.
 
 ## Dynamic Topology
 
@@ -135,10 +137,10 @@ if k == 10:
 
 ## Migrating existing projects
 
-After installing the `legacy` extra, import the weighted graph and the original Python/ZeroMQ network together.
+For earlier Python/ZeroMQ experiments, install the `legacy` extra. It lets you use the weighted graph, the original network and the legacy quantizer that still accepts `dtype`.
 
 ```python
-from conops.legacy import Graph, Network
+from conops.legacy import Graph, Network, UniformQuantize
 ```
 
 To keep using the Rust backend, pass neighbor IDs and apply weights in your application. See the [migration guide](docs/network.md#migration).
@@ -146,6 +148,6 @@ To keep using the Rust backend, pass neighbor IDs and apply weights in your appl
 ## Documentation
 
 - [Network](docs/network.md) covers connections, exchange ordering, topology changes, failures, and buffer ownership.
-- [Data transform guide](docs/transforms.md) covers quantization, noise, and custom transforms.
+- [Data transform guide](docs/transforms.md) covers quantization, sparsification, noise and custom transforms.
 - [Architecture](docs/architecture.md) describes the Rust backend and wire protocol.
 - Browse [complete examples](examples/) for more experiments.

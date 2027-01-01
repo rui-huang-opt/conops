@@ -118,10 +118,12 @@ wait
 ```python
 from conops.transform import UniformQuantize
 
-q8 = UniformQuantize(dtype="int8")
+q8 = UniformQuantize(bits=8)
 local, received = network.exchange_with_local(x, transform=q8)
 received = network.exchange(x)
 ```
+
+使用 `UniformQuantize(bits=4)` 可将两个量化值打包到一个字节中。`SignQuantize()` 每个元素只传输一位符号。实际载荷大小见[量化指南](docs/transforms.md#choosing-a-quantizer)。
 
 ## 动态拓扑
 
@@ -135,10 +137,10 @@ if k == 10:
 
 ## 旧项目迁移
 
-原先使用 Python/ZeroMQ 的项目安装 `legacy` 可选依赖后，可从同一模块导入带权图和旧版网络。
+复现早期 Python/ZeroMQ 实验时，安装 `legacy` 可选依赖后即可导入带权图、旧版网络和仍接受 `dtype` 参数的量化器。
 
 ```python
-from conops.legacy import Graph, Network
+from conops.legacy import Graph, Network, UniformQuantize
 ```
 
 继续使用 Rust 后端时，请传入邻居 ID，并在应用层处理加权聚合。详见[迁移说明](docs/network.md#migration)。
@@ -146,6 +148,6 @@ from conops.legacy import Graph, Network
 ## 更多文档
 
 - [网络使用指南](docs/network.md)介绍连接配置、交换顺序、拓扑切换、故障处理和缓冲区管理。
-- [数据变换指南](docs/transforms.md)介绍量化、噪声和自定义变换。
+- [数据变换指南](docs/transforms.md)介绍量化、稀疏化、噪声和自定义变换。
 - [架构文档](docs/architecture.md)介绍 Rust 后端和通信协议。
 - [示例目录](examples/)提供完整程序。

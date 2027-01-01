@@ -1,5 +1,6 @@
 import math
 import secrets
+from collections.abc import Callable
 from numbers import Real
 from typing import Protocol
 
@@ -104,96 +105,102 @@ class Identity:
 _INDEX_DTYPE = np.dtype("<u4")
 
 
-class _SparseK:
-    """Shared sparse format: little-endian uint32 indices followed by values."""
+def _sparse_params(
+    k: int | None,
+    ratio: float | None,
+) -> tuple[int | None, float | None]:
+    if (k is None) == (ratio is None):
+        raise ValueError("Specify exactly one of k or ratio")
 
-    def __init__(self, k: int | None = None, *, ratio: float | None = None) -> None:
-        if (k is None) == (ratio is None):
-            raise ValueError("Specify exactly one of k or ratio")
-        if k is not None:
-            if isinstance(k, bool) or not isinstance(k, (int, np.integer)):
-                raise TypeError("k must be an integer")
-            if k < 1:
-                raise ValueError("k must be positive")
-        if ratio is not None:
-            if isinstance(ratio, (bool, np.bool_)) or not isinstance(ratio, Real):
-                raise TypeError("ratio must be a real number")
-            ratio = float(ratio)
-            if not 0 < ratio <= 1:
-                raise ValueError("ratio must be in (0, 1]")
+    if k is not None:
+        if isinstance(k, bool) or not isinstance(k, (int, np.integer)):
+            raise TypeError("k must be an integer")
+        if k < 1:
+            raise ValueError("k must be positive")
 
-        self.k = int(k) if k is not None else None
-        self.ratio = ratio
+    if ratio is not None:
+        if isinstance(ratio, (bool, np.bool_)) or not isinstance(ratio, Real):
+            raise TypeError("ratio must be a real number")
+        ratio = float(ratio)
 
-    def _select(self, flat: NDArray, count: int) -> NDArray:
-        raise NotImplementedError
+        if not 0 < ratio <= 1:
+            raise ValueError("ratio must be in (0, 1]")
 
-    def _encode(
-        self,
-        state: NDArray,
-        *,
-        unbiased: bool = False,
-    ) -> tuple[bytes, NDArray]:
-        """Select coordinates in C order and pack them into one byte array."""
-        if state.dtype.kind not in "iuf":
-            raise TypeError("Expected a real floating-point or integer array")
-        if unbiased and state.dtype.kind != "f":
-            raise TypeError("Unbiased RandomK requires a floating-point array")
-        size = state.size
-        if size > 2**32:
-            raise ValueError("Array exceeds the uint32 index range")
-
-        if self.k is not None:
-            count = min(self.k, size)
-        else:
-            assert self.ratio is not None
-            count = math.ceil(self.ratio * size)
-
-        meta = SparseMeta(dtype=state.dtype.str, shape=state.shape, count=count)
-        meta_bytes = msgspec.msgpack.encode(meta)
-        flat = state.ravel()
-        if count == size:
-            # Full selection, including an empty array, needs no indices.
-            return meta_bytes, flat.view(np.uint8)
-
-        indices = self._select(flat, count)
-        offset = count * _INDEX_DTYPE.itemsize
-        payload = np.empty(offset + count * state.itemsize, dtype=np.uint8)
-        payload[:offset].view(_INDEX_DTYPE)[:] = indices
-        values = payload[offset:].view(state.dtype)
-        values[:] = flat[indices]
-        if unbiased:
-            values *= np.float64(size / count)
-        return meta_bytes, payload
-
-    @staticmethod
-    def decode(meta_bytes: bytes, payload: bytes | memoryview) -> NDArray:
-        """Restore the original shape and dtype, filling omitted entries with zero."""
-        meta = msgspec.msgpack.decode(meta_bytes, type=SparseMeta)
-        dtype = np.dtype(meta.dtype)
-        if dtype.kind not in "iuf" or any(dim < 0 for dim in meta.shape):
-            raise ValueError("Invalid sparse dtype or shape")
-
-        size = math.prod(meta.shape)
-        count = meta.count
-        if size > 2**32 or not 0 <= count <= size or (size > 0 and count == 0):
-            raise ValueError("Invalid sparse element count")
-
-        offset = 0 if count == size else count * _INDEX_DTYPE.itemsize
-        if len(payload) != offset + count * dtype.itemsize:
-            raise ValueError("Invalid sparse payload size")
-
-        values = np.frombuffer(payload, dtype=dtype, count=count, offset=offset)
-        if count == size:
-            return values.reshape(meta.shape)
-
-        indices = np.frombuffer(payload, dtype=_INDEX_DTYPE, count=count)
-        result = np.zeros(size, dtype=dtype)
-        result[indices] = values
-        return result.reshape(meta.shape)
+    return int(k) if k is not None else None, ratio
 
 
-class TopK(_SparseK):
+def _encode_sparse(
+    state: NDArray,
+    k: int | None,
+    ratio: float | None,
+    select: Callable[[NDArray, int], NDArray],
+    *,
+    unbiased: bool = False,
+) -> tuple[bytes, NDArray]:
+    """Select coordinates in C order and pack them into one byte array."""
+    if state.dtype.kind not in "iuf":
+        raise TypeError("Expected a real floating-point or integer array")
+    if unbiased and state.dtype.kind != "f":
+        raise TypeError("Unbiased RandomK requires a floating-point array")
+
+    size = state.size
+    if size > 2**32:
+        raise ValueError("Array exceeds the uint32 index range")
+
+    if k is not None:
+        count = min(k, size)
+    else:
+        assert ratio is not None
+        count = math.ceil(ratio * size)
+
+    meta = SparseMeta(dtype=state.dtype.str, shape=state.shape, count=count)
+    meta_bytes = msgspec.msgpack.encode(meta)
+    flat = state.ravel()
+    if count == size:
+        # Full selection, including an empty array, needs no indices.
+        return meta_bytes, flat.view(np.uint8)
+
+    indices = select(flat, count)
+    offset = count * _INDEX_DTYPE.itemsize
+    payload = np.empty(offset + count * state.itemsize, dtype=np.uint8)
+    payload[:offset].view(_INDEX_DTYPE)[:] = indices
+    values = payload[offset:].view(state.dtype)
+    values[:] = flat[indices]
+
+    if unbiased:
+        values *= np.float64(size / count)
+
+    return meta_bytes, payload
+
+
+def _decode_sparse(meta_bytes: bytes, payload: bytes | memoryview) -> NDArray:
+    """Restore the original shape and dtype, filling omitted entries with zero."""
+    meta = msgspec.msgpack.decode(meta_bytes, type=SparseMeta)
+    dtype = np.dtype(meta.dtype)
+    if dtype.kind not in "iuf" or any(dim < 0 for dim in meta.shape):
+        raise ValueError("Invalid sparse dtype or shape")
+
+    size = math.prod(meta.shape)
+    count = meta.count
+    if size > 2**32 or not 0 <= count <= size or (size > 0 and count == 0):
+        raise ValueError("Invalid sparse element count")
+
+    offset = 0 if count == size else count * _INDEX_DTYPE.itemsize
+    if len(payload) != offset + count * dtype.itemsize:
+        raise ValueError("Invalid sparse payload size")
+
+    values = np.frombuffer(payload, dtype=dtype, count=count, offset=offset)
+    if count == size:
+        return values.reshape(meta.shape)
+
+    indices = np.frombuffer(payload, dtype=_INDEX_DTYPE, count=count)
+    result = np.zeros(size, dtype=dtype)
+    result[indices] = values
+
+    return result.reshape(meta.shape)
+
+
+class TopK:
     """
     Keep the largest absolute values of a real array across all dimensions.
 
@@ -207,10 +214,11 @@ class TopK(_SparseK):
     >>> top = TopK(ratio=0.01)
     """
 
-    def encode(self, state: NDArray) -> tuple[bytes, NDArray]:
-        return self._encode(state)
+    def __init__(self, k: int | None = None, *, ratio: float | None = None) -> None:
+        self.k, self.ratio = _sparse_params(k, ratio)
 
-    def _select(self, flat: NDArray, count: int) -> NDArray:
+    @staticmethod
+    def _select(flat: NDArray, count: int) -> NDArray:
         if flat.dtype.kind == "u":
             magnitude = flat
         elif flat.dtype.kind == "i":
@@ -218,10 +226,16 @@ class TopK(_SparseK):
             magnitude = np.abs(flat).view(f"u{flat.itemsize}")
         else:
             magnitude = np.abs(flat)
+
         return np.argpartition(magnitude, -count)[-count:]
 
+    def encode(self, state: NDArray) -> tuple[bytes, NDArray]:
+        return _encode_sparse(state, self.k, self.ratio, self._select)
 
-class RandomK(_SparseK):
+    decode = staticmethod(_decode_sparse)
+
+
+class RandomK:
     """
     Sample coordinates uniformly without replacement across all dimensions.
 
@@ -242,7 +256,7 @@ class RandomK(_SparseK):
         unbiased: bool = False,
         seed: int | None = None,
     ) -> None:
-        super().__init__(k, ratio=ratio)
+        self.k, self.ratio = _sparse_params(k, ratio)
         self.unbiased = unbiased
         self._rng = npr.default_rng(seed)
 
@@ -250,383 +264,373 @@ class RandomK(_SparseK):
         return self._rng.choice(flat.size, size=count, replace=False, shuffle=False)
 
     def encode(self, state: NDArray) -> tuple[bytes, NDArray]:
-        return self._encode(state, unbiased=self.unbiased)
+        return _encode_sparse(
+            state,
+            self.k,
+            self.ratio,
+            self._select,
+            unbiased=self.unbiased,
+        )
+
+    decode = staticmethod(_decode_sparse)
+
+
+# The dtype field on the wire contains a NumPy dtype string for byte-aligned
+# integers. A distinct marker keeps old readers from treating INT4 as INT8.
+_INT4 = "int4-lsb"
+_QMeta = QuantizeMeta | BlockQuantizeMeta | FixedQuantizeMeta | DitheredQuantizeMeta
+
+
+def _pack_int4(q: NDArray) -> NDArray[np.uint8]:
+    """Pack signed codes in C order, even indices in the low nibble."""
+    flat = q.ravel().view(np.uint8)
+    packed: NDArray[np.uint8] = np.empty((flat.size + 1) // 2, dtype=np.uint8)
+    np.bitwise_and(flat[::2], 0x0F, out=packed)
+    high = flat[1::2]
+    np.bitwise_or(packed[: high.size], high << np.uint8(4), out=packed[: high.size])
+
+    return packed
+
+
+def _unpack_int4(payload: bytes | memoryview, size: int) -> NDArray[np.int8]:
+    packed = np.frombuffer(payload, dtype=np.int8)
+    if packed.size != (size + 1) // 2:
+        raise ValueError("Invalid INT4 payload length")
+
+    # Right shifts of signed bytes extend the sign of each nibble.
+    values = np.empty(size, dtype=np.int8)
+    values[::2] = (packed << 4) >> 4
+    values[1::2] = packed[: size // 2] >> 4
+
+    return values
+
+
+def _decode_quantized(meta: _QMeta, payload: bytes | memoryview) -> NDArray:
+    if any(dim < 0 for dim in meta.shape):
+        raise ValueError("Invalid quantized shape")
+    if meta.dtype == _INT4:
+        values = _unpack_int4(payload, math.prod(meta.shape))
+    else:
+        dtype = np.dtype(meta.dtype)
+        if dtype.kind != "i":
+            raise ValueError("Expected signed integer codes")
+
+        values = np.frombuffer(payload, dtype=dtype)
+
+    return values.reshape(meta.shape)
+
+
+def _quantization_params(bits: int) -> tuple[int, np.dtype, str]:
+    if not isinstance(bits, (int, np.integer)):
+        raise TypeError("bits must be an integer")
+
+    if bits not in (4, 8, 16, 32):
+        raise ValueError("bits must be 4, 8, 16 or 32")
+
+    bits = int(bits)
+    qmax = (1 << (bits - 1)) - 1
+    dtype = np.dtype(f"int{max(8, bits)}")
+
+    return qmax, dtype, _INT4 if bits == 4 else dtype.str
+
+
+def _prepare_state(state: NDArray, bits: int) -> NDArray:
+    if state.dtype.kind not in "iuf":
+        raise TypeError("Expected a real floating-point or integer array")
+
+    if state.dtype.kind in "iu" or bits == 32:
+        return state.astype(np.float64, copy=False)
+
+    if state.itemsize < 4:
+        return state.astype(np.float32)
+
+    return state
+
+
+def _encode_quantized(
+    meta: _QMeta,
+    rounded: NDArray,
+    dtype: np.dtype,
+) -> tuple[bytes, NDArray]:
+    codes = rounded.astype(dtype, copy=False)
+    payload = _pack_int4(codes) if meta.dtype == _INT4 else codes
+
+    return msgspec.msgpack.encode(meta), payload
+
+
+def _dynamic_scale(values: NDArray, qmax: int) -> float:
+    max_abs = float(np.max(np.abs(values))) if values.size else 0.0
+
+    return max_abs / qmax if max_abs > 0 else 1.0
+
+
+def _decode_uniform(meta_bytes: bytes, payload: bytes | memoryview) -> NDArray:
+    meta = msgspec.msgpack.decode(meta_bytes, type=QuantizeMeta)
+    codes = _decode_quantized(meta, payload)
+
+    return np.asarray(codes * meta.scale, dtype=np.dtype(meta.source_dtype))
+
+
+def _fixed_codes(values: NDArray, step: float, qmax: int) -> NDArray:
+    rounded = np.asarray(values / step)
+    np.round(rounded, out=rounded)
+
+    if not np.all(np.abs(rounded) <= qmax):
+        raise OverflowError("state exceeds the representable quantization range")
+
+    return rounded
 
 
 class UniformQuantize:
-    """
-    Dynamic symmetric uniform quantization transform.
+    """Round to the nearest symmetric level using one scale per array.
 
-    The input state is quantized element-wise to a signed integer type using
-    a scale determined from the maximum absolute value of the current state.
-    The quantization levels are uniformly spaced and symmetric around zero.
-
-    For a quantization range [-q_max, q_max], the scale is defined as
-
-        scale = max(abs(state)) / q_max,
-
-    and the state is quantized as
-
-        q = clip(round(state / scale), -q_max, q_max).
-
-    During decoding, the quantized state is dequantized by multiplying it by
-    the transmitted scale and converted back to the original data type.
-
-    Parameters
-    ----------
-    dtype : str, optional
-        Signed integer data type used for quantization.
-        Defaults to ``"int8"``.
-
-    Raises
-    ------
-    TypeError
-        If ``dtype`` is not a signed integer data type.
+    Choose 4, 8 (default), 16 or 32 bits. The scale is max(abs(state))
+    divided by 2**(bits - 1) - 1, or 1 for empty and all-zero arrays.
+    INT4 uses levels -7 to 7 and packs two values per byte in C order.
+    The final high nibble is zero for odd lengths.
     """
 
-    def __init__(self, dtype: str = "int8") -> None:
-        dtype_ = np.dtype(dtype)
-
-        if not np.issubdtype(dtype_, np.signedinteger):
-            raise TypeError("dtype must be a signed integer dtype")
-
-        info = np.iinfo(dtype_)
-
-        self.dtype = dtype_
-        self._qmax = min(abs(info.min), info.max)
+    def __init__(self, bits: int = 8) -> None:
+        self._qmax, self._dtype, self._format = _quantization_params(bits)
+        self.bits = int(bits)
 
     def encode(self, state: NDArray) -> tuple[bytes, NDArray]:
-        source_dtype = state.dtype.str
+        values = _prepare_state(state, self.bits)
+        scale = _dynamic_scale(values, self._qmax)
+        rounded = np.asarray(values / scale)
+        np.round(rounded, out=rounded)
+        np.clip(rounded, -self._qmax, self._qmax, out=rounded)
+        meta = QuantizeMeta(state.dtype.str, self._format, state.shape, scale)
 
-        if state.size == 0:
-            scale = 1.0
-        else:
-            max_abs = float(np.max(np.abs(state)))
-            scale = max_abs / self._qmax if max_abs > 0 else 1.0
+        return _encode_quantized(meta, rounded, self._dtype)
 
-        scaled_state = state / scale
-        rounded_state = np.asarray(np.round(scaled_state))
-        np.clip(rounded_state, -self._qmax, self._qmax, out=rounded_state)
+    decode = staticmethod(_decode_uniform)
 
-        quantized_state = rounded_state.astype(self.dtype, copy=False)
 
-        meta = QuantizeMeta(
-            source_dtype=source_dtype,
-            dtype=self.dtype.str,
-            shape=quantized_state.shape,
-            scale=scale,
-        )
+class StochasticQuantize:
+    """Use the same scale and format as UniformQuantize with random rounding.
 
-        meta_bytes = msgspec.msgpack.encode(meta)
+    Choose 4, 8 (default), 16 or 32 bits. Only encoding samples randomness.
+    The probability of rounding up is the fractional part of the scaled value.
+    """
 
-        return meta_bytes, quantized_state
+    def __init__(self, bits: int = 8) -> None:
+        self._qmax, self._dtype, self._format = _quantization_params(bits)
+        self.bits = int(bits)
 
-    def decode(self, meta_bytes: bytes, payload: bytes | memoryview) -> NDArray:
-        meta = msgspec.msgpack.decode(meta_bytes, type=QuantizeMeta)
+    def encode(self, state: NDArray) -> tuple[bytes, NDArray]:
+        values = _prepare_state(state, self.bits)
+        scale = _dynamic_scale(values, self._qmax)
+        scaled = values / scale
+        lower = np.floor(scaled)
+        rounded = np.asarray(lower + (npr.random(state.shape) < scaled - lower))
+        np.clip(rounded, -self._qmax, self._qmax, out=rounded)
+        meta = QuantizeMeta(state.dtype.str, self._format, state.shape, scale)
+        return _encode_quantized(meta, rounded, self._dtype)
 
-        dtype = np.dtype(meta.dtype)
-        source_dtype = np.dtype(meta.source_dtype)
-
-        quantized_state = np.frombuffer(payload, dtype=dtype).reshape(meta.shape)
-
-        return (quantized_state * meta.scale).astype(source_dtype, copy=False)
+    decode = staticmethod(_decode_uniform)
 
 
 class BlockUniformQuantize:
-    """
-    Block-wise dynamic symmetric uniform quantization transform.
+    """Apply symmetric quantization to consecutive blocks in C order.
 
-    The input state is flattened and divided into fixed-size blocks.
-    Each block is quantized independently using a scale determined by
-    the maximum absolute value within that block.
-
-    For each block, the scale is defined as
-
-        scale = max(abs(block)) / q_max,
-
-    where ``q_max`` is the maximum positive value representable by the
-    target signed integer type.
-
-    Parameters
-    ----------
-    block_size : int, optional
-        Number of elements per quantization block.
-        Defaults to ``256``.
-
-    dtype : str, optional
-        Signed integer data type used for quantization.
-        Defaults to ``"int8"``.
-
-    Raises
-    ------
-    ValueError
-        If ``block_size`` is not positive.
-
-    TypeError
-        If ``dtype`` is not a signed integer data type.
+    Choose 4, 8 (default), 16 or 32 bits. Each block has its own scale.
+    INT4 packs across block boundaries, with padding only at the array end.
     """
 
-    def __init__(self, block_size: int = 256, dtype: str = "int8") -> None:
+    def __init__(self, block_size: int = 256, bits: int = 8) -> None:
+        self._qmax, self._dtype, self._format = _quantization_params(bits)
+        self.bits = int(bits)
+
+        if not isinstance(block_size, (int, np.integer)):
+            raise TypeError("block_size must be an integer")
+
         if block_size <= 0:
             raise ValueError("block_size must be positive")
 
-        dtype_ = np.dtype(dtype)
-
-        if not np.issubdtype(dtype_, np.signedinteger):
-            raise TypeError("dtype must be a signed integer dtype")
-
-        info = np.iinfo(dtype_)
-
-        self.block_size = block_size
-        self.dtype = dtype_
-        self._qmax = min(abs(info.min), info.max)
+        self.block_size = int(block_size)
 
     def encode(self, state: NDArray) -> tuple[bytes, NDArray]:
-        flat_state = state.reshape(-1)
-
-        n_blocks = (flat_state.size + self.block_size - 1) // self.block_size
-
+        flat = _prepare_state(state, self.bits).reshape(-1)
+        n_blocks = (flat.size + self.block_size - 1) // self.block_size
         padded_size = n_blocks * self.block_size
 
-        padded_state = np.zeros(padded_size, dtype=state.dtype)
-        padded_state[: flat_state.size] = flat_state
+        if padded_size != flat.size:
+            padded = np.zeros(padded_size, dtype=flat.dtype)
+            padded[: flat.size] = flat
+        else:
+            padded = flat
 
-        blocks = padded_state.reshape(n_blocks, self.block_size)
-
+        blocks = padded.reshape(n_blocks, self.block_size)
         max_abs = np.max(np.abs(blocks), axis=1)
-
         scales = np.where(max_abs > 0, max_abs / self._qmax, 1.0)
-
-        scaled_blocks = blocks / scales[:, None]
-        rounded_blocks = np.round(scaled_blocks)
-
-        np.clip(rounded_blocks, -self._qmax, self._qmax, out=rounded_blocks)
-        quantized_blocks = rounded_blocks.astype(self.dtype, copy=False)
-
-        quantized_state = quantized_blocks.reshape(-1)[: flat_state.size].reshape(
-            state.shape
-        )
+        rounded = blocks / scales[:, None]
+        np.round(rounded, out=rounded)
+        np.clip(rounded, -self._qmax, self._qmax, out=rounded)
+        rounded = rounded.reshape(-1)[: flat.size].reshape(state.shape)
 
         meta = BlockQuantizeMeta(
             source_dtype=state.dtype.str,
-            dtype=self.dtype.str,
+            dtype=self._format,
             shape=state.shape,
             block_size=self.block_size,
             scales=tuple(float(scale) for scale in scales),
         )
 
-        meta_bytes = msgspec.msgpack.encode(meta)
-
-        return meta_bytes, quantized_state
+        return _encode_quantized(meta, rounded, self._dtype)
 
     def decode(self, meta_bytes: bytes, payload: bytes | memoryview) -> NDArray:
         meta = msgspec.msgpack.decode(meta_bytes, type=BlockQuantizeMeta)
+        codes = _decode_quantized(meta, payload).reshape(-1)
 
-        dtype = np.dtype(meta.dtype)
+        block_size = meta.block_size
+        if block_size <= 0:
+            raise ValueError("Invalid block size")
+
+        full, tail = divmod(codes.size, block_size)
+        if len(meta.scales) != full + (tail > 0):
+            raise ValueError("Invalid scale count")
+
         source_dtype = np.dtype(meta.source_dtype)
+        work_dtype = np.result_type(source_dtype, np.float32)
 
-        quantized_state = np.frombuffer(payload, dtype=dtype).reshape(meta.shape)
-        flat_state = quantized_state.reshape(-1)
+        if codes.itemsize >= 4 or source_dtype.kind in "iu":
+            work_dtype = np.dtype(np.float64)
 
-        scales = np.asarray(meta.scales, dtype=source_dtype)
+        scales = np.asarray(meta.scales, dtype=work_dtype)
+        result = np.empty(codes.size, dtype=work_dtype)
+        end = full * block_size
 
-        n_full_blocks = flat_state.size // meta.block_size
-        full_size = n_full_blocks * meta.block_size
-
-        dequantized_state = np.empty(flat_state.size, dtype=source_dtype)
-
-        if n_full_blocks > 0:
-            block_size = meta.block_size
-
-            full_blocks = flat_state[:full_size].reshape(n_full_blocks, block_size)
-            output_blocks = dequantized_state[:full_size].reshape(
-                n_full_blocks, block_size
-            )
-
-            np.multiply(full_blocks, scales[:n_full_blocks, None], out=output_blocks)
-
-        if full_size < flat_state.size:
+        if full:
             np.multiply(
-                flat_state[full_size:],
-                scales[n_full_blocks],
-                out=dequantized_state[full_size:],
+                codes[:end].reshape(full, block_size),
+                scales[:full, None],
+                out=result[:end].reshape(full, block_size),
             )
 
-        return dequantized_state.reshape(meta.shape)
+        if tail:
+            np.multiply(codes[end:], scales[full], out=result[end:])
+
+        return result.reshape(meta.shape).astype(source_dtype, copy=False)
 
 
 class FixedUniformQuantize:
-    """
-    Fixed-step symmetric uniform quantization transform.
+    """Round to a fixed positive step using 4, 8, 16 (default) or 32 bits.
 
-    Each state element is quantized using a fixed quantization step.
-    In the absence of saturation, the element-wise quantization error
-    is bounded by half of the quantization step.
-
-    Parameters
-    ----------
-    step : float
-        Quantization step size.
-
-    dtype : str, optional
-        Signed integer data type used for quantization.
-        Defaults to ``"int16"``.
+    Raise OverflowError if a rounded code exceeds the symmetric range.
     """
 
-    def __init__(self, step: float, dtype: str = "int16") -> None:
-        if step <= 0:
-            raise ValueError("step must be positive")
+    def __init__(self, step: float, bits: int = 16) -> None:
+        self._qmax, self._dtype, self._format = _quantization_params(bits)
+        self.bits = int(bits)
 
-        dtype_ = np.dtype(dtype)
+        _check_positive("step", step)
 
-        if not np.issubdtype(dtype_, np.signedinteger):
-            raise TypeError("dtype must be a signed integer dtype")
-
-        info = np.iinfo(dtype_)
-
-        self.step = step
-        self.dtype = dtype_
-        self._qmax = min(abs(info.min), info.max)
+        self.step = float(step)
 
     def encode(self, state: NDArray) -> tuple[bytes, NDArray]:
-        scaled_state = state / self.step
-        rounded_state = np.round(scaled_state)
-
-        if np.any(np.abs(rounded_state) > self._qmax):
-            raise OverflowError("state exceeds the representable quantization range")
-
-        quantized_state = rounded_state.astype(self.dtype, copy=False)
-
-        meta = FixedQuantizeMeta(
-            source_dtype=state.dtype.str,
-            dtype=self.dtype.str,
-            shape=state.shape,
-            step=self.step,
-        )
-
-        meta_bytes = msgspec.msgpack.encode(meta)
-
-        return meta_bytes, quantized_state
+        rounded = _fixed_codes(_prepare_state(state, self.bits), self.step, self._qmax)
+        meta = FixedQuantizeMeta(state.dtype.str, self._format, state.shape, self.step)
+        return _encode_quantized(meta, rounded, self._dtype)
 
     def decode(self, meta_bytes: bytes, payload: bytes | memoryview) -> NDArray:
         meta = msgspec.msgpack.decode(meta_bytes, type=FixedQuantizeMeta)
-
-        dtype = np.dtype(meta.dtype)
-        source_dtype = np.dtype(meta.source_dtype)
-
-        quantized_state = np.frombuffer(payload, dtype=dtype).reshape(meta.shape)
-
-        return (quantized_state * meta.step).astype(source_dtype, copy=False)
+        codes = _decode_quantized(meta, payload)
+        return np.asarray(codes * meta.step, dtype=np.dtype(meta.source_dtype))
 
 
-class StochasticQuantize:
-    """
-    Dynamic symmetric uniform quantization with stochastic rounding.
+class DitheredQuantize:
+    """Fixed-step quantization with subtractive uniform dither.
 
-    The quantization scale is determined from the maximum absolute value
-    of the current state. Each scaled value is randomly rounded to one
-    of its two neighboring integer levels such that the reconstructed
-    value is unbiased in expectation.
-
-    Parameters
-    ----------
-    dtype : str, optional
-        Signed integer data type used for quantization.
-        Defaults to ``"int8"``.
+    Choose 4, 8, 16 (default) or 32 bits. A transmitted seed lets each
+    decoder regenerate and subtract the same dither. Out-of-range codes
+    raise OverflowError.
     """
 
-    def __init__(self, dtype: str = "int8") -> None:
-        dtype_ = np.dtype(dtype)
+    def __init__(self, step: float, bits: int = 16) -> None:
+        self._qmax, self._dtype, self._format = _quantization_params(bits)
+        self.bits = int(bits)
 
-        if not np.issubdtype(dtype_, np.signedinteger):
-            raise TypeError("dtype must be a signed integer dtype")
+        _check_positive("step", step)
 
-        info = np.iinfo(dtype_)
+        self.step = float(step)
 
-        self.dtype = dtype_
-        self._qmax = min(abs(info.min), info.max)
+    @staticmethod
+    def _dither(meta: DitheredQuantizeMeta) -> NDArray:
+        rng = npr.default_rng(meta.seed)
+        return rng.uniform(-0.5 * meta.step, 0.5 * meta.step, size=meta.shape)
 
     def encode(self, state: NDArray) -> tuple[bytes, NDArray]:
-        if state.size == 0:
-            scale = 1.0
-        else:
-            max_abs = float(np.max(np.abs(state)))
-            scale = max_abs / self._qmax if max_abs > 0 else 1.0
-
-        scaled_state = state / scale
-
-        lower = np.floor(scaled_state)
-        probability = scaled_state - lower
-
-        random_values = npr.random(state.shape)
-
-        quantized_state = np.asarray(lower + (random_values < probability))
-        np.clip(quantized_state, -self._qmax, self._qmax, out=quantized_state)
-        quantized_state = quantized_state.astype(self.dtype, copy=False)
-
-        meta = QuantizeMeta(
-            source_dtype=state.dtype.str,
-            dtype=self.dtype.str,
-            shape=state.shape,
-            scale=scale,
+        seed = int(npr.randint(0, np.iinfo(np.int32).max))
+        meta = DitheredQuantizeMeta(
+            state.dtype.str,
+            self._format,
+            state.shape,
+            self.step,
+            seed,
         )
+        rounded = _fixed_codes(state + self._dither(meta), self.step, self._qmax)
 
-        meta_bytes = msgspec.msgpack.encode(meta)
-
-        return meta_bytes, quantized_state
+        return _encode_quantized(meta, rounded, self._dtype)
 
     def decode(self, meta_bytes: bytes, payload: bytes | memoryview) -> NDArray:
-        meta = msgspec.msgpack.decode(meta_bytes, type=QuantizeMeta)
+        meta = msgspec.msgpack.decode(meta_bytes, type=DitheredQuantizeMeta)
+        codes = _decode_quantized(meta, payload)
+        restored = codes * meta.step - self._dither(meta)
 
-        dtype = np.dtype(meta.dtype)
-        source_dtype = np.dtype(meta.source_dtype)
+        return np.asarray(restored, dtype=np.dtype(meta.source_dtype))
 
-        quantized_state = np.frombuffer(payload, dtype=dtype).reshape(meta.shape)
 
-        return (quantized_state * meta.scale).astype(source_dtype, copy=False)
+# Omit legacy "scale" on packed frames so old decoders reject even a
+# one-element packed message. DPQuantize continues to use SignMeta.
+class _SignWireMeta(msgspec.Struct, frozen=True, omit_defaults=True):
+    source_dtype: str
+    shape: tuple[int, ...]
+    sign1_lsb_scale: float | None = None
+    scale: float | None = None
 
 
 class SignQuantize:
-    """
-    Sign-based quantization transform.
+    """Pack eight signs per byte, least significant bit first in C order.
 
-    Each state element is represented by its sign, while a shared scale
-    is computed as the mean absolute value of the state. The decoded
-    state is reconstructed as
-
-        scale * sign(state).
-
-    The encoded payload uses ``int8`` values in ``{-1, 1}``.
-
-    Notes
-    -----
-    Although this is a sign quantizer, the current implementation stores
-    each sign as an ``int8`` value. It therefore uses one byte per element
-    rather than packing signs into individual bits.
+    One denotes a nonnegative value. Unused high bits are zero. Reconstruct
+    each sign as +/- the mean absolute value of the original array.
     """
 
     def encode(self, state: NDArray) -> tuple[bytes, NDArray]:
-        if state.size == 0:
-            scale = 0.0
-        else:
-            scale = float(np.mean(np.abs(state)))
+        values = state.astype(np.float64) if state.dtype.kind == "i" else state
+        scale = float(np.mean(np.abs(values))) if values.size else 0.0
+        meta = _SignWireMeta(state.dtype.str, state.shape, sign1_lsb_scale=scale)
+        packed = np.packbits(state >= 0, bitorder="little")
 
-        quantized_state = np.where(state >= 0, 1, -1).astype(np.int8, copy=False)
-
-        meta = SignMeta(source_dtype=state.dtype.str, shape=state.shape, scale=scale)
-
-        meta_bytes = msgspec.msgpack.encode(meta)
-
-        return meta_bytes, quantized_state
+        return msgspec.msgpack.encode(meta), packed
 
     def decode(self, meta_bytes: bytes, payload: bytes | memoryview) -> NDArray:
-        meta = msgspec.msgpack.decode(meta_bytes, type=SignMeta)
+        meta = msgspec.msgpack.decode(meta_bytes, type=_SignWireMeta)
+        if any(dim < 0 for dim in meta.shape):
+            raise ValueError("Invalid sign shape")
 
-        source_dtype = np.dtype(meta.source_dtype)
+        if meta.sign1_lsb_scale is None:
+            if meta.scale is None:
+                raise ValueError("Missing sign scale")
 
-        quantized_state = np.frombuffer(payload, dtype=np.int8).reshape(meta.shape)
+            scale = meta.scale
+            signs = np.frombuffer(payload, dtype=np.int8).reshape(meta.shape)
 
-        return (quantized_state * meta.scale).astype(source_dtype, copy=False)
+        else:
+            scale = meta.sign1_lsb_scale
+            size = math.prod(meta.shape)
+            packed = np.frombuffer(payload, dtype=np.uint8)
+
+            if meta.scale is not None or packed.size != (size + 7) // 8:
+                raise ValueError("Invalid packed sign frame")
+
+            signs = np.unpackbits(packed, count=size, bitorder="little").view(np.int8)
+            signs *= 2
+            signs -= 1
+            signs = signs.reshape(meta.shape)
+
+        return np.asarray(signs * scale, dtype=np.dtype(meta.source_dtype))
 
 
 class DPQuantize:
@@ -662,13 +666,8 @@ class DPQuantize:
     """
 
     def __init__(self, epsilon: float, bound: float) -> None:
-        # A finite, positive epsilon is required for a valid privacy budget.
-        if not np.isfinite(epsilon) or epsilon <= 0:
-            raise ValueError("epsilon must be finite and positive")
-
-        # A finite, positive bound ensures valid clipping and randomization probabilities.
-        if not np.isfinite(bound) or bound <= 0:
-            raise ValueError("bound must be finite and positive")
+        _check_positive("epsilon", epsilon)
+        _check_positive("bound", bound)
 
         self.epsilon = float(epsilon)
         self.bound = float(bound)
@@ -706,95 +705,6 @@ class DPQuantize:
         source_dtype = np.dtype(meta.source_dtype)
         quantized_state = np.frombuffer(payload, dtype=np.int8).reshape(meta.shape)
         return (quantized_state * meta.scale).astype(source_dtype, copy=False)
-
-
-class DitheredQuantize:
-    """
-    Fixed-step uniform quantization with subtractive dithering.
-
-    Before quantization, independent uniform dither is added to each
-    state element. The same dither is regenerated during decoding from
-    a transmitted random seed and subtracted from the reconstructed
-    state.
-
-    In the absence of saturation, the element-wise reconstruction error
-    is bounded by half of the quantization step.
-
-    Parameters
-    ----------
-    step : float
-        Quantization step size.
-
-    dtype : str, optional
-        Signed integer data type used for quantization.
-        Defaults to ``"int16"``.
-
-    Raises
-    ------
-    ValueError
-        If ``step`` is not positive.
-
-    TypeError
-        If ``dtype`` is not a signed integer data type.
-    """
-
-    def __init__(self, step: float, dtype: str = "int16") -> None:
-        if step <= 0:
-            raise ValueError("step must be positive")
-
-        dtype_ = np.dtype(dtype)
-
-        if not np.issubdtype(dtype_, np.signedinteger):
-            raise TypeError("dtype must be a signed integer dtype")
-
-        info = np.iinfo(dtype_)
-
-        self.step = step
-        self.dtype = dtype_
-        self._qmax = min(abs(info.min), info.max)
-
-    def encode(self, state: NDArray) -> tuple[bytes, NDArray]:
-        seed = int(npr.randint(0, np.iinfo(np.int32).max))
-
-        rng = np.random.default_rng(seed)
-
-        dither = rng.uniform(-0.5 * self.step, 0.5 * self.step, size=state.shape)
-
-        scaled_state = (state + dither) / self.step
-        rounded_state = np.round(scaled_state)
-
-        if np.any(np.abs(rounded_state) > self._qmax):
-            raise OverflowError("state exceeds the representable quantization range")
-
-        quantized_state = rounded_state.astype(self.dtype, copy=False)
-
-        meta = DitheredQuantizeMeta(
-            source_dtype=state.dtype.str,
-            dtype=self.dtype.str,
-            shape=state.shape,
-            step=self.step,
-            seed=seed,
-        )
-
-        meta_bytes = msgspec.msgpack.encode(meta)
-
-        return meta_bytes, quantized_state
-
-    def decode(self, meta_bytes: bytes, payload: bytes | memoryview) -> NDArray:
-        meta = msgspec.msgpack.decode(meta_bytes, type=DitheredQuantizeMeta)
-
-        dtype = np.dtype(meta.dtype)
-        source_dtype = np.dtype(meta.source_dtype)
-
-        quantized_state = np.frombuffer(payload, dtype=dtype).reshape(meta.shape)
-
-        rng = np.random.default_rng(meta.seed)
-
-        dither = rng.uniform(-0.5 * meta.step, 0.5 * meta.step, size=meta.shape)
-
-        reconstructed_state = quantized_state * meta.step - dither
-
-        return reconstructed_state.astype(source_dtype, copy=False)
 
 
 def _check_positive(name: str, value: float) -> None:

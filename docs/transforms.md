@@ -20,8 +20,8 @@ For example, a model and a gradient tracker can use different precisions on the 
 from conops import Network
 from conops.transform import UniformQuantize
 
-q8 = UniformQuantize(dtype="int8")
-q16 = UniformQuantize(dtype="int16")
+q8 = UniformQuantize(bits=8)
+q16 = UniformQuantize(bits=16)
 network = Network(node_id, graph[node_id], transform=q16)
 
 try:
@@ -39,31 +39,57 @@ See [multi_vars.py](../examples/multi_vars.py) for a complete two-variable examp
 
 ## Built-in transforms
 
-The examples below use floating-point input arrays. The `dtype` of a quantizer selects its transmitted integer representation. Decoding reconstructs values in the source dtype, so casting back to that dtype does not recover lost precision.
+The five quantizers with a `bits` parameter accept `4`, `8`, `16` or `32`. The table shows their defaults. Decoding restores the original array shape and dtype. Quantization can still change the values.
 
 | Transform | Encoding and reconstruction |
 |---|---|
 | `Identity()` | Preserve the values, shape and dtype. Decoding can return a view of the payload. |
-| `UniformQuantize(dtype="int8")` | Set one symmetric scale from the maximum absolute value of the array and round to the nearest level. |
-| `BlockUniformQuantize(block_size=256, dtype="int8")` | Flatten the array and use a separate scale per block. Restore the original shape on decode. |
-| `FixedUniformQuantize(step, dtype="int16")` | Round on a fixed grid. Raise `OverflowError` if a rounded value exceeds the available symmetric range. |
-| `StochasticQuantize(dtype="int8")` | Use a dynamic scale and randomly round each value to one of the two neighboring levels. |
-| `DitheredQuantize(step, dtype="int16")` | Add uniform dither before rounding and transmit its seed so the decoder can subtract the same dither. Out-of-range values raise `OverflowError`. |
-| `SignQuantize()` | Send signs and a shared mean absolute value. Zero maps to the positive sign. |
+| `UniformQuantize(bits=8)` | Set one symmetric scale from the maximum absolute value of the array and round to the nearest level. |
+| `BlockUniformQuantize(block_size=256, bits=8)` | Flatten the array and use a separate scale per block. Restore the original shape on decode. |
+| `FixedUniformQuantize(step, bits=16)` | Round on a fixed grid. Raise `OverflowError` if a rounded value exceeds the available symmetric range. |
+| `StochasticQuantize(bits=8)` | Use a dynamic scale and randomly round each value to one of the two neighboring levels. |
+| `DitheredQuantize(step, bits=16)` | Add uniform dither before rounding and transmit its seed so the decoder can subtract the same dither. Out-of-range values raise `OverflowError`. |
+| `SignQuantize()` | Pack eight signs per byte and send the mean absolute value as a shared scale. Zero maps to the positive sign. |
 | `TopK(k=100)` | Keep the coordinates with the largest absolute values. |
 | `RandomK(ratio=0.1)` | Sample coordinates uniformly without replacement. |
 | `LaplaceNoise(loc=0.0, scale=1.0)` | Add Laplace noise with variance `2 * scale**2`. |
 | `GaussianNoise(loc=0.0, scale=1.0)` | Add Gaussian noise with standard deviation `scale`. |
 | `TruncatedLaplaceNoise(low, high, loc=0.0, scale=1.0)` | Sample Laplace noise conditioned on the specified interval. |
-| `DPQuantize(epsilon, bound)` | Clip each element to a public bound and transmit a randomized sign. The encoder divides the per-array budget across elements. |
+| `DPQuantize(epsilon, bound)` | Clip each element to a public bound and transmit each randomized sign as one int8 byte. The encoder divides the per-array budget across elements. |
 
 ### Choosing a quantizer
 
-Start with `UniformQuantize` when you want a predictable payload size. For a float64 array with 200,000 elements, the raw payload takes 1,600,000 bytes. Int16 uses 400,000 bytes and int8 uses 200,000 bytes, before metadata and framing.
+Start with `UniformQuantize(bits=8)` for a single scale per array. If a few large entries dominate the scale, try `BlockUniformQuantize(block_size=256, bits=4)`. Smaller blocks adapt to local magnitudes but require more scales in the metadata. With a known range, `FixedUniformQuantize` keeps the same grid across exchanges.
 
-If a few large entries dominate the scale, try `BlockUniformQuantize`. Smaller blocks let each scale follow the local magnitude more closely, but add more metadata. When the numerical range is known in advance, a fixed step makes the quantization grid consistent across exchanges.
+The five configurable quantizers use symmetric signed codes from `-qmax` to `qmax`, where `qmax = 2**(bits - 1) - 1`. At 4 bits, the 15 levels run from −7 to 7. For dynamic uniform quantization, the scale is the maximum absolute value divided by `qmax`. Empty or all-zero inputs use a scale of 1.
 
-Both sign-based transforms store each sign in one int8 byte. The current implementation does not pack eight signs into one byte.
+For an array of `N` elements, the following sizes exclude metadata and network framing.
+
+| Representation | Payload bytes | Example with 25,601 elements |
+|---|---:|---:|
+| FP32 with `Identity()` | `4 * N` | 102,404 |
+| INT32 | `4 * N` | 102,404 |
+| INT16 | `2 * N` | 51,202 |
+| INT8 | `N` | 25,601 |
+| Packed INT4 | `(N + 1) // 2` | 12,801 |
+| `SignQuantize()` | `(N + 7) // 8` | 3,201 |
+| `DPQuantize(epsilon, bound)` | `N` | 25,601 |
+
+**INT4.** ConOps flattens the codes in C order and packs each pair into a byte using four-bit two’s complement. The first code occupies the low four bits. For example, `[-7, 7, -1]` becomes `[0x79, 0x0F]`. Only the final byte may have four unused high bits, even when the block size is odd.
+
+**Sign.** `SignQuantize()` packs signs in C order, starting with the least significant bit. A set bit means the input was nonnegative. Decoding multiplies each recovered sign by the mean absolute value of the input. Both packed formats zero unused high bits and recover the element count from the original shape.
+
+### Migrating from dtype
+
+For the current API, replace `UniformQuantize(dtype="int8")` with `UniformQuantize(bits=8)`. Apply the same change to the other four configurable quantizers. To reproduce older experiments with the original implementation, install the [legacy extra](network.md#legacy-api) and import the legacy class explicitly.
+
+```python
+from conops.legacy import UniformQuantize as LegacyUniformQuantize
+
+legacy_q8 = LegacyUniformQuantize(dtype="int8")
+```
+
+The current decoders can read earlier INT8, INT16 and unpacked sign messages. Upgrade all participants before sending packed INT4 or packed signs. Older decoders cannot read these formats.
 
 ### Measuring encoded size
 
@@ -74,8 +100,8 @@ import numpy as np
 
 from conops.transform import BlockUniformQuantize
 
-x = np.linspace(-1.0, 1.0, 200_000, dtype=np.float64)
-q = BlockUniformQuantize(block_size=256, dtype="int8")
+x = np.linspace(-1.0, 1.0, 25_601, dtype=np.float32)
+q = BlockUniformQuantize(block_size=256, bits=4)
 meta, payload = q.encode(x)
 
 print("Input bytes", x.nbytes)
@@ -84,7 +110,7 @@ print("Metadata bytes", len(meta))
 print("Encoded bytes", len(meta) + payload.nbytes)
 ```
 
-For the current DATA format, add 13 bytes for the type, exchange ID and metadata length when checking [message limits](network.md#message-limits). The outer four-byte length prefix is separate.
+This example sends 12,801 payload bytes and stores 101 block scales in the metadata. For the current DATA format, add 13 bytes for the type, exchange ID and metadata length when checking [message limits](network.md#message-limits). The outer four-byte length prefix is separate.
 
 ## Sparsification
 
@@ -115,7 +141,7 @@ For example, an algorithm that tracks compressed updates can advance its local e
 ```python
 from conops.transform import StochasticQuantize
 
-q = StochasticQuantize(dtype="int8")
+q = StochasticQuantize(bits=8)
 delta = x - estimate
 local_delta, peer_deltas = network.exchange_with_local(delta, transform=q, timeout=30)
 estimate = estimate + local_delta

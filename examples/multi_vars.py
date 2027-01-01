@@ -35,8 +35,8 @@ def consensus(
     x[0] = npr.uniform(-100.0, 100.0, n_state)
     y[0] = npr.uniform(-100.0, 100.0, n_state)
 
-    q8 = UniformQuantize(dtype="int8")
-    q16 = UniformQuantize(dtype="int16")
+    q8 = UniformQuantize(bits=8)
+    q16 = UniformQuantize(bits=16)
     network = Network(node_id=idx, neighbors=neighbors)
 
     try:

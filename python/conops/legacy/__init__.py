@@ -2,5 +2,6 @@
 
 from .graph import Graph
 from .network import Network
+from .transform import UniformQuantize
 
-__all__ = ["Graph", "Network"]
+__all__ = ["Graph", "Network", "UniformQuantize"]
