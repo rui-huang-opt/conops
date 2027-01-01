@@ -204,7 +204,7 @@ def exchange_with_local_worker(
     endpoints: dict[str, str],
 ) -> tuple[np.ndarray, dict[str, np.ndarray]]:
     neighbors = tuple(other for other in NODE_IDS if other != node_id)
-    transform = UniformQuantize(dtype="int8")
+    transform = UniformQuantize(bits=8)
 
     network = Network(
         node_id,
